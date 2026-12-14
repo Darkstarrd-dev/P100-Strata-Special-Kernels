@@ -1,0 +1,1965 @@
+From 5a539e104574003049e87bdbe0b22ae5be0168fc Mon Sep 17 00:00:00 2001
+From: Darkstarrd-dev <hpymdk83@gmail.com>
+Date: Mon, 14 Dec 2026 15:51:13 +0800
+Subject: [PATCH] feat(qwen4): opt-in inference-time MoE Top-K 16 + Watch Your
+ Norms (Eq. 4)
+
+---
+ engine/include/strata/kernels/cpu/pool.hpp    |   2 +-
+ .../include/strata/kernels/native_router.hpp  |  16 +-
+ engine/include/strata/prefill/kernels.hpp     |  23 +-
+ engine/src/core/layer.cpp                     |   5 +-
+ engine/src/core/verify.cpp                    |  11 +-
+ engine/src/kernels/cuda/native_moe.cu         |  72 +++--
+ engine/src/kernels/cuda/native_router.cu      |  84 ++++--
+ engine/src/kernels/native_multi_parity.cpp    |  53 +++-
+ engine/src/prefill/kernels.cu                 | 268 ++++++++++++------
+ engine/src/prefill/lm_kernels_parity.cu       |  20 +-
+ engine/src/prefill/prefill.cpp                | 243 ++++++++--------
+ engine/src/program/generate.cpp               |  39 ++-
+ 12 files changed, 552 insertions(+), 284 deletions(-)
+
+diff --git a/engine/include/strata/kernels/cpu/pool.hpp b/engine/include/strata/kernels/cpu/pool.hpp
+index 09f0140..4dd7e26 100644
+--- a/engine/include/strata/kernels/cpu/pool.hpp
++++ b/engine/include/strata/kernels/cpu/pool.hpp
+@@ -250,7 +250,7 @@ public:
+     /// Plan v0.3 P6: the same for a native pack's layer (ggml-cpu arithmetic, `nact` activations).
+     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n,
+                                 NativeArithmetic arithmetic = NativeArithmetic::Default);
+-    static constexpr int kMaxSplitMulti = 96;
++    static constexpr int kMaxSplitMulti = 128;
+     /// STRATA_L3_PF / STRATA_POOL_STATIC (opt-in): the native row phases (modes 5/6) give worker j the rows
+     /// [per*j/n, per*(j+1)/n) of every expert of the phase and the host none, so the rows a worker computes are the
+     /// rows `prefetch_next` had that same worker read.  They take the two-phase batch, not STRATA_POOL_DEP's one batch.
+diff --git a/engine/include/strata/kernels/native_router.hpp b/engine/include/strata/kernels/native_router.hpp
+index b4ffaa7..afee610 100644
+--- a/engine/include/strata/kernels/native_router.hpp
++++ b/engine/include/strata/kernels/native_router.hpp
+@@ -6,6 +6,11 @@ namespace strata::kernels {
+ // This experiment is off by default and does not modify the legacy router.
+ void native_router_set_enabled(bool enabled);
+ bool native_router_enabled();
++// Opt-in inference-time Top-K override (0 = model geometry default) and Watch Your Norms (EMNLP 2026 Eq. 4)
++// normalization rank count norm_k (0 = K; for Qwen4 256-expert k=16, norm_k=8 divides all 16 probs by sum of top-8).
++void native_router_set_topk_override(int topk, int norm_k);
++int native_router_topk_override();
++int native_router_norm_k_override();
+ 
+ // Pinned CUDA topk-moe contract for ONE token, 512 experts, top 10, softmax,
+ // no selection bias, lower normalization clamp 2^-14, and scale 1.
+@@ -17,11 +22,14 @@ void native_router_top10(const float* logits, int32_t* ids, float* weights, void
+ /// n_tok rows at once (logits [n,512], ids/weights [n,10]); each row exactly as the single call.
+ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream);
+ /// The same contract for a model family's (experts, top-k): 512 / 10 (Flash-Next: the two calls above, unchanged) and
+-/// 256 / 8 (Qwen3.6-35B-A3B).  logits [n_tok, n_expert], ids / weights [n_tok, k].  CUDA / HIP.
++/// 256 / 8 or opt-in 256 / 16 (Qwen4-35B-A3B).  logits [n_tok, n_expert], ids / weights [n_tok, k].  CUDA / HIP.
++/// When norm_k > 0 and norm_k < k (256 / 16 with norm_k = 8), applies Watch Your Norms Eq. 4 (sum over top norm_k).
+ bool native_router_topk_supported(int n_expert, int k);
+-void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream);
+-/// 256 / 8 opt-in (`STRATA_ROUTER_LOGITS=1`): top-8 directly on logits, softmax over the 8 selected (8 expf vs 256).
+-void native_router_topk_logits(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream);
++void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream,
++                        int norm_k = 0);
++/// 256 / {8,16} opt-in (`STRATA_ROUTER_LOGITS=1`): top-k directly on logits, softmax over selected (supports norm_k).
++void native_router_topk_logits(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream,
++                               int k = 8, int norm_k = 0);
+ /// STRATA_ROUTE_RESIDENT: swap non-resident tail-rank experts for resident ones within `margin` logits (see the .cu).
+ /// `stats` is nullptr or 4 device uint64 counters: tail entries seen, swaps, non-resident before, non-resident after.
+ void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,
+diff --git a/engine/include/strata/prefill/kernels.hpp b/engine/include/strata/prefill/kernels.hpp
+index b080e44..67e9fce 100644
+--- a/engine/include/strata/prefill/kernels.hpp
++++ b/engine/include/strata/prefill/kernels.hpp
+@@ -43,13 +43,14 @@ bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_
+ bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot, const float* w, const float* shared,
+                                   const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                   float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
+-                                  uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);
++                                  uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false, int k_used = 0);
+ /// CUDA: gr_combine_f32_write_norm_rs + fused next-half HC inject dot product into inj_next_out [T, HC].
+ bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_t* slot, const float* w,
+                                          const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                          const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
+                                          uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
+-                                         uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);
++                                         uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false,
++                                         int k_used = 0);
+ /// S23 (STRATA_CVEC_FUSE=1): gr_write, then the control vector (v_l = layer l's direction row, *s_l its scale,
+ /// *on the request flag, mode 0 project / 1 add; cvec_kernel's arithmetic), then gr_norm_rs with the next half's
+ /// norm - one pass over R, the same bits as the three kernels.
+@@ -107,8 +108,9 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate,
+                                int64_t T, void* stream);
+ 
+ // ---- MoE
+-/// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).
+-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream);
++/// softmax over n_expert, top-k (ties to the lower id), weights renormalised over top norm_k (0 -> k).
++void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream,
++           int k_used = 0, int norm_k = 0);
+ /// Expert blob (Strata pack layout, Q2_0) -> BF16 matrices: gate/up interleaved [1280, 2560], down [2560, 640].
+ void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
+ /// h16[n, r] = fp16(silu(gu[n, 2r]) * gu[n, 2r + 1])   (the interleaved expert gate/up)
+@@ -132,10 +134,10 @@ void fewrows_record(void* rec, const void* blob, int ne, int o0, void* stream);
+ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream);
+ /// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_k w[t, k] * D[slot[t, k], :]
+ void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
+-                 int64_t T, void* stream, const float* row_sd = nullptr);
++                 int64_t T, void* stream, const float* row_sd = nullptr, int k_used = 0);
+ /// moe_combine with the expert rows as FP16 (2,560 halves a row, fused::dm_f16_used()); shared and bo 16-byte aligned.
+ void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo, int64_t T,
+-                   void* stream);
++                   void* stream, int k_used = 0);
+ /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): acc[t, :] = shared[t, :] * sigmoid(sg[t]) - the shared expert's
+ /// part of moe_combine, written before the routed experts are known.
+ void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream);
+@@ -148,11 +150,12 @@ void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off
+ /// D[slot[t, k], :], in k order) + peer[t, :] + shared[t, :] * sigmoid(sg[t]).  `peer` (the peer's per-token sums)
+ /// may be mapped host memory.
+ void moe_combine_peer(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg,
+-                      const float* peer, int64_t rows_local, float* bo, int64_t T, void* stream);
+-/// sum[t, :] += wk[p] * rows[r, :] with p = pair[r], t = p / 10 (the routed pair's token), for n rows of ONE expert
++                      const float* peer, int64_t rows_local, float* bo, int64_t T, void* stream, int k_used = 0);
++/// sum[t, :] += wk[p] * rows[r, :] with p = pair[r], t = p / k_used (the routed pair's token), for n rows of ONE expert
+ /// (no token twice: launches in a fixed expert order make the sums repeatable).  After eddoursul/Strata's
+ /// moe_scatter_add (f8de703).
+-void peer_scatter_add(float* sum, const float* rows, const float* wk, const int32_t* pair, int64_t n, void* stream);
++void peer_scatter_add(float* sum, const float* rows, const float* wk, const int32_t* pair, int64_t n, void* stream,
++                      int k_used = 0);
+ /// The same for a group of experts in one launch (a token may recur): token tok[b] adds its rows list[start[b] ..
+ /// start[b + 1]) in that order (the experts' order), row r at rows[r - r0]: bitwise the per-expert launches'.
+ /// eddoursul/Strata's moe_gather_add, with the weight looked up through the row's pair.
+@@ -160,7 +163,7 @@ void peer_gather_add(float* sum, const float* rows, int64_t r0, const float* wk,
+                      const int32_t* start, const int32_t* list, int64_t n_tok, void* stream);
+ /// moe_combine_peer with the peer's sums in FP16 (`peer16`, may be mapped host memory)
+ void moe_combine_peer16(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg,
+-                        const uint16_t* peer16, int64_t rows_local, float* bo, int64_t T, void* stream);
++                        const uint16_t* peer16, int64_t rows_local, float* bo, int64_t T, void* stream, int k_used = 0);
+ /// y = FP16 bits of x, saturated at +-65504 (the peer's sums on their way back; eddoursul/Strata 2acfac4)
+ void sums_to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
+ /// dst[0, n) = FP32 of the FP16 src[0, n) (n a multiple of 8, 16-byte aligned; src may be mapped host memory)
+diff --git a/engine/src/core/layer.cpp b/engine/src/core/layer.cpp
+index 1717b1e..6b8225a 100644
+--- a/engine/src/core/layer.cpp
++++ b/engine/src/core/layer.cpp
+@@ -419,7 +419,8 @@ project_bf16(x, b.x_bf16, (const uint16_t*) w_router->data, b.logits, g.n_embd,
+ // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
+ // the native fused router is canonical-512x10 only; anything else takes the generic top-k kernel
+ if (native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) k)) {
+-    try { native_router_topk(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, 1, stream); }
++    const int norm_k = (k == 16) ? native_router_norm_k_override() : 0;
++    try { native_router_topk(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, 1, stream, norm_k); }
+     catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
+ } else router_top10(b.logits, 1, (int) g.n_expert, (int) k, b.ids, b.weights, stream);
+ // ---- THE DOORBELL, AND IT IS THE WHOLE POINT OF THE PROTOCOL.  The routed experts' INPUT (`x`) and the
+@@ -444,7 +445,7 @@ strata::kernels::doorbell_ring(db->d_seq, stream);    }    return true;}
+ bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
+                       const float* x, float* logits, int32_t* ids, float* weights, int n, void* stream, std::string& err) {
+     using namespace strata::kernels;
+-    const bool batched = native_bf16_projections && !(native_router_enabled() && g.n_expert == 512 && k == 10) &&
++    const bool batched = native_bf16_projections && !(native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) k)) &&
+                          !std::getenv("STRATA_ROUTE_PER_TOKEN");
+     if (!batched || n == 1) {
+         for (int t = 0; t < n; ++t) {
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 8024e01..81f8ed3 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -1042,7 +1042,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+         err = "verify: " + why + " (the verify window reproduces the default native decode path)";
+         return false;
+     }
+-    if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != (int) strata::core::kCompiledGeometry.n_expert_used || g.ssm_state_size != 128 ||
++    const bool k_ok = ss.k == (int) strata::core::kCompiledGeometry.n_expert_used ||
++                      (g.n_expert == 256 && strata::core::kCompiledGeometry.n_expert_used == 8 && ss.k == 16);
++    if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || !k_ok || g.ssm_state_size != 128 ||
+         g.ssm_d_conv != 4) {
+         err = "verify: geometry differs from the artifact's";
+         return false;
+@@ -2814,10 +2816,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 if (!sg_ready)
+                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
+                                           NE, n, cs);
+-                if (NE == 256 && K == 8 && router_logits)
+-                    native_router_topk_logits(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
++                const int norm_k = (K == 16) ? native_router_norm_k_override() : 0;
++                if (NE == 256 && (K == 8 || K == 16) && router_logits)
++                    native_router_topk_logits(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, (int) K, norm_k);
+                 else
+-                    native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
++                    native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs, norm_k);
+             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
+         } else if (dec_batch && route_window_on()) {
+             // a router the native one does not take (it is 512 x 10 only: the Coder's 256 experts) for the whole
+diff --git a/engine/src/kernels/cuda/native_moe.cu b/engine/src/kernels/cuda/native_moe.cu
+index 66e7512..6bc327d 100644
+--- a/engine/src/kernels/cuda/native_moe.cu
++++ b/engine/src/kernels/cuda/native_moe.cu
+@@ -73,13 +73,13 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
+     }
+     output[col] = sum;
+ }
+-template<bool ZADD = false, bool GATED = false>
++template<int K_EXPERTS, bool ZADD = false, bool GATED = false>
+ __global__ void combine_k_vec4(const float4* __restrict__ parts4, const float* __restrict__ weights,
+                                const float4* __restrict__ shared4, float4* __restrict__ output4,
+                                int64_t n4, const float* __restrict__ sg = nullptr) {
+     const int64_t tk = blockIdx.y;
+-    parts4 += tk * KU * n4;
+-    weights += tk * KU;
++    parts4 += tk * K_EXPERTS * n4;
++    weights += tk * K_EXPERTS;
+     if (shared4) shared4 += tk * n4;
+     output4 += tk * n4;
+     const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+@@ -94,7 +94,7 @@ __global__ void combine_k_vec4(const float4* __restrict__ parts4, const float* _
+     }
+     float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
+ #pragma unroll
+-    for (int expert = 1; expert < KU; ++expert) {
++    for (int expert = 1; expert < K_EXPERTS; ++expert) {
+         const float w = __ldg(weights + expert);
+         float4 p = parts4[int64_t(expert) * n4 + c4];
+         if constexpr (ZADD) {
+@@ -137,10 +137,12 @@ __global__ void combine_k_vec4(const float4* __restrict__ parts4, const float* _
+     }
+     output4[c4] = sum;
+ }
+-__global__ void combine_k10_vec4_hits(const float4* __restrict__ parts4, const float4* __restrict__ hits4,
+-                                      const int32_t* __restrict__ dst, const int32_t* __restrict__ count,
+-                                      const float* __restrict__ weights, const float4* __restrict__ shared4,
+-                                      float4* __restrict__ output4, int64_t n4) {
++template<int K_EXPERTS>
++__global__ void combine_k_vec4_hits(const float4* __restrict__ parts4, const float4* __restrict__ hits4,
++                                    const int32_t* __restrict__ dst, const int32_t* __restrict__ count,
++                                    const float* __restrict__ weights, const float4* __restrict__ shared4,
++                                    float4* __restrict__ output4, int64_t n4) {
++    static_assert(K_EXPERTS <= 31, "hit_mask bitmask fits in signed 32-bit int");
+     const int64_t tk = blockIdx.y;
+     __shared__ int hit_mask;
+     if (threadIdx.x == 0) hit_mask = 0;
+@@ -148,13 +150,13 @@ __global__ void combine_k10_vec4_hits(const float4* __restrict__ parts4, const f
+     const int nh = *count;
+     for (int h = threadIdx.x; h < nh; h += blockDim.x) {
+         const int r = dst[h];
+-        if (r / KU == (int) tk) atomicOr(&hit_mask, 1 << (r % KU));
++        if (r / K_EXPERTS == (int) tk) atomicOr(&hit_mask, 1 << (r % K_EXPERTS));
+     }
+     __syncthreads();
+     const int mask = hit_mask;
+-    parts4 += tk * KU * n4;
+-    hits4 += tk * KU * n4;
+-    weights += tk * KU;
++    parts4 += tk * K_EXPERTS * n4;
++    hits4 += tk * K_EXPERTS * n4;
++    weights += tk * K_EXPERTS;
+     shared4 += tk * n4;
+     output4 += tk * n4;
+     const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+@@ -164,7 +166,7 @@ __global__ void combine_k10_vec4_hits(const float4* __restrict__ parts4, const f
+     if (mask & 1) { const float4 hh = hits4[c4]; p0.x += hh.x; p0.y += hh.y; p0.z += hh.z; p0.w += hh.w; }
+     float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
+ #pragma unroll
+-    for (int expert = 1; expert < KU; ++expert) {
++    for (int expert = 1; expert < K_EXPERTS; ++expert) {
+         const float w = __ldg(weights + expert);
+         float4 p = parts4[int64_t(expert) * n4 + c4];
+         if ((mask >> expert) & 1) { const float4 hh = hits4[int64_t(expert) * n4 + c4]; p.x += hh.x; p.y += hh.y; p.z += hh.z; p.w += hh.w; }
+@@ -189,7 +191,7 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
+     return ap < bp + bn && bp < ap + an;
+ }
+ bool vec4_combine_supported(const float* parts, const float* shared, const float* output, int64_t n_embd, int64_t k) {
+-    return k == KU && n_embd > 0 && (n_embd & 3) == 0 &&
++    return (k == KU || (KU == 8 && k == 16)) && n_embd > 0 && (n_embd & 3) == 0 &&
+            (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0;
+ }
+ template<bool ZADD, bool GATED>
+@@ -197,9 +199,15 @@ void launch_combine(const float* parts, const float* weights, const float* share
+                     int64_t n_embd, int64_t k, int n_tok, cudaStream_t s, const float* sg = nullptr) {
+     if (vec4_combine_supported(parts, shared, output, n_embd, k) && (!GATED || shared != nullptr)) {
+         const int64_t n4 = n_embd >> 2;
+-        combine_k_vec4<ZADD, GATED><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, s>>>(
+-            reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
+-            reinterpret_cast<float4*>(output), n4, sg);
++        if (k == KU) {
++            combine_k_vec4<KU, ZADD, GATED><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, s>>>(
++                reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
++                reinterpret_cast<float4*>(output), n4, sg);
++        } else {
++            combine_k_vec4<16, ZADD, GATED><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, s>>>(
++                reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
++                reinterpret_cast<float4*>(output), n4, sg);
++        }
+     } else {
+         combine<ZADD, GATED><<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, s>>>(
+             parts, weights, shared, output, n_embd, int(k), sg);
+@@ -210,8 +218,8 @@ void native_moe_combine_set_enabled(bool value) { enabled.store(value, std::memo
+ bool native_moe_combine_enabled() { return enabled.load(std::memory_order_relaxed); }
+ void native_moe_combine(const float* parts, const float* weights, const float* shared,
+                         float* output, int64_t n_embd, int64_t k, void* stream) {
+-    if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > 15)
+-        throw std::invalid_argument("native MoE combine requires a stream, positive width and 1..15 experts");
++    if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > 16)
++        throw std::invalid_argument("native MoE combine requires a stream, positive width and 1..16 experts");
+     const size_t row_bytes = size_t(n_embd) * sizeof(float);
+     const size_t part_bytes = row_bytes * size_t(k), weight_bytes = size_t(k) * sizeof(float);
+     if (!valid_span(parts, part_bytes) || !valid_span(weights, weight_bytes) || !valid_span(output, row_bytes)
+@@ -237,18 +245,24 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits,
+                                          const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
+                                          int n_tok, void* stream) {
+     if (!stream || !native_moe_combine_hits_supported(parts, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
+-        throw std::invalid_argument("native MoE combine (hits added) requires k = 10, aligned spans, 1..8 tokens (16 in a wide build)");
++        throw std::invalid_argument("native MoE combine (hits added) requires supported k, aligned spans, 1..8 tokens (16 in a wide build)");
+     const int64_t n4 = n_embd >> 2;
+-    combine_k10_vec4_hits<<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+-        reinterpret_cast<const float4*>(parts), reinterpret_cast<const float4*>(hits), dst, count, weights,
+-        reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4);
++    if (k == KU) {
++        combine_k_vec4_hits<KU><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
++            reinterpret_cast<const float4*>(parts), reinterpret_cast<const float4*>(hits), dst, count, weights,
++            reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4);
++    } else {
++        combine_k_vec4_hits<16><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
++            reinterpret_cast<const float4*>(parts), reinterpret_cast<const float4*>(hits), dst, count, weights,
++            reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4);
++    }
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
+ void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
+                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
+-    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
+-        throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
++    if (!stream || n_embd <= 0 || k < 1 || k > 16 || n_tok < 1)
++        throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..16 experts, tokens");
+     if (shared != nullptr) {
+         launch_combine<false, false>(parts, weights, shared, output, n_embd, k, n_tok, static_cast<cudaStream_t>(stream));
+     } else {
+@@ -261,16 +275,16 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
+ void native_moe_combine_multi_hits_gated(const float* hits, const float* weights, const float* shared,
+                                          const float* shared_gate, float* output, int64_t n_embd, int64_t k, int n_tok,
+                                          void* stream) {
+-    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || !shared || !shared_gate)
+-        throw std::invalid_argument("native MoE combine (hits, gated) requires a stream, width, 1..15 experts, tokens");
++    if (!stream || n_embd <= 0 || k < 1 || k > 16 || n_tok < 1 || !shared || !shared_gate)
++        throw std::invalid_argument("native MoE combine (hits, gated) requires a stream, width, 1..16 experts, tokens");
+     launch_combine<true, true>(hits, weights, shared, output, n_embd, k, n_tok, static_cast<cudaStream_t>(stream), shared_gate);
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
+ void native_moe_combine_multi_hits(const float* hits, const float* weights, const float* shared, float* output,
+                                    int64_t n_embd, int64_t k, int n_tok, void* stream) {
+-    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
+-        throw std::invalid_argument("native MoE combine (hits) requires a stream, width, 1..15 experts, tokens");
++    if (!stream || n_embd <= 0 || k < 1 || k > 16 || n_tok < 1)
++        throw std::invalid_argument("native MoE combine (hits) requires a stream, width, 1..16 experts, tokens");
+     launch_combine<true, false>(hits, weights, shared, output, n_embd, k, n_tok, static_cast<cudaStream_t>(stream));
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+diff --git a/engine/src/kernels/cuda/native_router.cu b/engine/src/kernels/cuda/native_router.cu
+index 17ee118..7124267 100644
+--- a/engine/src/kernels/cuda/native_router.cu
++++ b/engine/src/kernels/cuda/native_router.cu
+@@ -31,6 +31,8 @@
+ namespace strata::kernels {
+ namespace {
+ std::atomic<bool> enabled{false};
++std::atomic<int> topk_override{0};
++std::atomic<int> norm_k_override{0};
+ __device__ __forceinline__ float warp_sum(float value) {
+ #pragma unroll
+     for (int mask = 16; mask; mask >>= 1) value += __shfl_xor_sync(0xffffffffu, value, mask, 32);
+@@ -151,11 +153,11 @@ __global__ void route_multi(const float* __restrict__ logits, int32_t* __restric
+ // The same contract for other (experts, top-k) shapes - Qwen3.6-35B-A3B's 256 / 8 - one warp per token, n_tok tokens
+ // (8 per block).  The 512 / 10 path keeps its own kernels above (the Flash-Next bits), this template is only used
+ // for the other shapes.
+-template <int NE, int K>
++template <int NE, int K, int NORM_K = K>
+ __launch_bounds__(256, 1)
+ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+                            int n_tok) {
+-    static_assert(NE % 32 == 0 && K <= 32, "experts in whole warps, at most 32 picks");
++    static_assert(NE % 32 == 0 && K <= 32 && NORM_K >= 1 && NORM_K <= K, "experts in whole warps, 1 <= NORM_K <= K <= 32");
+     constexpr int V = NE / 32;
+     const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
+     if (tk >= n_tok) return;
+@@ -200,7 +202,11 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
+                 if (lane + i * 32 == expert) values[i] = -INFINITY;   // unrolled register mask: no dynamic local-memory spill
+             }
+             ids[rank] = expert;
+-            selected_sum += best;
++            if constexpr (NORM_K < K) {
++                if (rank < NORM_K) selected_sum += best;
++            } else {
++                selected_sum += best;
++            }
+         }
+         if (rank == lane) selected = best;
+     }
+@@ -208,11 +214,11 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
+     const float inverse_selected_sum = 1.0f / selected_sum;
+     if (lane < K) weights[lane] = selected * inverse_selected_sum;
+ }
+-template <int NE, int K>
++template <int NE, int K, int NORM_K = K>
+ __launch_bounds__(256, 1)
+ __global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+                                   int n_tok) {
+-    static_assert(NE % 32 == 0 && K <= 32, "experts in whole warps, at most 32 picks");
++    static_assert(NE % 32 == 0 && K <= 32 && NORM_K >= 1 && NORM_K <= K, "experts in whole warps, 1 <= NORM_K <= K <= 32");
+     constexpr int V = NE / 32;
+     const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
+     if (tk >= n_tok) return;
+@@ -226,8 +232,7 @@ __global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __r
+     }
+     float sel_logit = -FLT_MAX;
+     float top0_logit = -FLT_MAX;
+-#pragma unroll
+-    for (int rank = 0; rank < K; ++rank) {
++    auto pick_rank = [&](int rank) {
+         float best = values[0];
+         int expert = lane;
+ #pragma unroll
+@@ -249,9 +254,16 @@ __global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __r
+             ids[rank] = expert;
+         }
+         if (rank == lane) sel_logit = best;
++    };
++    if constexpr (K <= 8) {
++#pragma unroll
++        for (int rank = 0; rank < K; ++rank) pick_rank(rank);
++    } else {
++#pragma unroll 1
++        for (int rank = 0; rank < K; ++rank) pick_rank(rank);
+     }
+     const float w_raw = (lane < K) ? expf(sel_logit - top0_logit) : 0.0f;
+-    float selected_sum = w_raw;
++    float selected_sum = (lane < NORM_K) ? w_raw : 0.0f;
+ #pragma unroll
+     for (int mask = 16; mask; mask >>= 1) selected_sum += __shfl_xor_sync(0xffffffffu, selected_sum, mask, 32);
+     selected_sum = max(selected_sum, 6.103515625e-5f);
+@@ -268,6 +280,12 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
+ }
+ void native_router_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
+ bool native_router_enabled() { return enabled.load(std::memory_order_relaxed); }
++void native_router_set_topk_override(int topk, int norm_k) {
++    topk_override.store(topk, std::memory_order_relaxed);
++    norm_k_override.store(norm_k, std::memory_order_relaxed);
++}
++int native_router_topk_override() { return topk_override.load(std::memory_order_relaxed); }
++int native_router_norm_k_override() { return norm_k_override.load(std::memory_order_relaxed); }
+ void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream) {
+     if (!stream || !valid(logits, 512 * 4) || !valid(ids, 10 * 4) || !valid(weights, 10 * 4)
+         || overlap(logits, 512 * 4, ids, 10 * 4) || overlap(logits, 512 * 4, weights, 10 * 4)
+@@ -285,28 +303,58 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
+-bool native_router_topk_supported(int n_expert, int k) { return (n_expert == 512 && k == 10) || (n_expert == 256 && k == 8); }
+-void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream) {
++bool native_router_topk_supported(int n_expert, int k) {
++    return (n_expert == 512 && k == 10) || (n_expert == 256 && (k == 8 || k == 16));
++}
++void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream,
++                        int norm_k) {
+     if (n_expert == 512 && k == 10) {   // Flash-Next: the pinned kernels above, unchanged
+         if (n_tok == 1) native_router_top10(logits, ids, weights, stream);
+         else native_router_top10_multi(logits, ids, weights, n_tok, stream);
+         return;
+     }
++    const int eff_norm_k = norm_k > 0 ? norm_k : k;
+     if (!stream || n_tok < 1 || !native_router_topk_supported(n_expert, k) ||
+         !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * k * 4) ||
+         !valid(weights, (size_t) n_tok * k * 4))
+         throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned buffers");
+-    route_topk<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+-        logits, ids, weights, n_tok);
++    const unsigned grid = (unsigned) ((n_tok + 7) / 8);
++    if (k == 8 && eff_norm_k == 8) {
++        route_topk<256, 8, 8><<<grid, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
++            logits, ids, weights, n_tok);
++    } else if (k == 16 && eff_norm_k == 8) {
++        route_topk<256, 16, 8><<<grid, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
++            logits, ids, weights, n_tok);
++    } else if (k == 16 && eff_norm_k == 16) {
++        route_topk<256, 16, 16><<<grid, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
++            logits, ids, weights, n_tok);
++    } else {
++        throw std::invalid_argument("native_router_topk: unsupported (k, norm_k) pair");
++    }
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
+-void native_router_topk_logits(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream) {
+-    if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 256 * 4) || !valid(ids, (size_t) n_tok * 8 * 4) ||
+-        !valid(weights, (size_t) n_tok * 8 * 4))
+-        throw std::invalid_argument("native_router_topk_logits: a stream and aligned [n,256] / [n,8] buffers");
+-    route_topk_logits<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, n_tok < 8 ? n_tok : 8), 0, static_cast<cudaStream_t>(stream)>>>(
+-        logits, ids, weights, n_tok);
++void native_router_topk_logits(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream,
++                               int k, int norm_k) {
++    const int eff_norm_k = norm_k > 0 ? norm_k : k;
++    if (!stream || n_tok < 1 || (k != 8 && k != 16) ||
++        !valid(logits, (size_t) n_tok * 256 * 4) || !valid(ids, (size_t) n_tok * k * 4) ||
++        !valid(weights, (size_t) n_tok * k * 4))
++        throw std::invalid_argument("native_router_topk_logits: a stream and aligned [n,256] / [n,k] buffers");
++    const unsigned grid = (unsigned) ((n_tok + 7) / 8);
++    const dim3 block(32, n_tok < 8 ? n_tok : 8);
++    if (k == 8 && eff_norm_k == 8) {
++        route_topk_logits<256, 8, 8><<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
++            logits, ids, weights, n_tok);
++    } else if (k == 16 && eff_norm_k == 8) {
++        route_topk_logits<256, 16, 8><<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
++            logits, ids, weights, n_tok);
++    } else if (k == 16 && eff_norm_k == 16) {
++        route_topk_logits<256, 16, 16><<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
++            logits, ids, weights, n_tok);
++    } else {
++        throw std::invalid_argument("native_router_topk_logits: unsupported (k, norm_k) pair");
++    }
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
+diff --git a/engine/src/kernels/native_multi_parity.cpp b/engine/src/kernels/native_multi_parity.cpp
+index 8c925ad..39c8e1e 100644
+--- a/engine/src/kernels/native_multi_parity.cpp
++++ b/engine/src/kernels/native_multi_parity.cpp
+@@ -127,10 +127,61 @@ int main(int argc, char**) {
+         cudaFree(d_l); cudaFree(d_i); cudaFree(d_w);
+     }
+ 
++    // ---- Qwen4 256-expert Top-K 16 + Watch Your Norms (EMNLP 2026 Eq. 4, norm_k=8)
++    {
++        const int n = 13, NE = 256, K8 = 8, K16 = 16;
++        std::vector<float> lg((size_t) n * NE);
++        for (auto& v : lg) v = gauss(rng) * 2.0f;
++        float* d_l = up(lg);
++        int32_t *d_i8 = nullptr, *d_i16 = nullptr, *d_i16l = nullptr;
++        float *d_w8 = nullptr, *d_w16 = nullptr, *d_w16l = nullptr;
++        check(cudaMalloc(&d_i8, (size_t) n * K8 * 4), "i8");
++        check(cudaMalloc(&d_w8, (size_t) n * K8 * 4), "w8");
++        check(cudaMalloc(&d_i16, (size_t) n * K16 * 4), "i16");
++        check(cudaMalloc(&d_w16, (size_t) n * K16 * 4), "w16");
++        check(cudaMalloc(&d_i16l, (size_t) n * K16 * 4), "i16l");
++        check(cudaMalloc(&d_w16l, (size_t) n * K16 * 4), "w16l");
++        native_router_topk(d_l, d_i8, d_w8, NE, K8, n, st, 8);
++        native_router_topk(d_l, d_i16, d_w16, NE, K16, n, st, 8);
++        native_router_topk_logits(d_l, d_i16l, d_w16l, n, st, K16, 8);
++        check(cudaDeviceSynchronize(), "sync");
++        const auto i8 = down(d_i8, (size_t) n * K8);
++        const auto w8 = down(d_w8, (size_t) n * K8);
++        const auto i16 = down(d_i16, (size_t) n * K16);
++        const auto w16 = down(d_w16, (size_t) n * K16);
++        const auto i16l = down(d_i16l, (size_t) n * K16);
++        const auto w16l = down(d_w16l, (size_t) n * K16);
++        int wyn_bad = 0;
++        for (int t = 0; t < n; ++t) {
++            // Top-8 of k=16 norm_k=8 must be BITWISE identical to k=8 norm_k=8
++            if (std::memcmp(i8.data() + t * K8, i16.data() + t * K16, K8 * 4) != 0 ||
++                std::memcmp(w8.data() + t * K8, w16.data() + t * K16, K8 * 4) != 0) {
++                ++wyn_bad;
++            }
++            // Full FP64 reference check for all 16 ranks (both full-softmax and logits-only kernels)
++            std::vector<int> ord(NE);
++            for (int i = 0; i < NE; ++i) ord[i] = i;
++            const float* row = lg.data() + (size_t) t * NE;
++            std::sort(ord.begin(), ord.end(), [&](int a, int b) { return row[a] != row[b] ? row[a] > row[b] : a < b; });
++            double sum8 = 0.0;
++            for (int j = 0; j < K8; ++j) sum8 += std::exp((double) row[ord[j]] - row[ord[0]]);
++            for (int j = 0; j < K16; ++j) {
++                const double want = std::exp((double) row[ord[j]] - row[ord[0]]) / sum8;
++                if (i16[(size_t) t * K16 + j] != ord[j] || std::fabs(w16[(size_t) t * K16 + j] - want) > 1e-5) ++wyn_bad;
++                if (i16l[(size_t) t * K16 + j] != ord[j] || std::fabs(w16l[(size_t) t * K16 + j] - want) > 1e-5) ++wyn_bad;
++            }
++        }
++        std::printf("  %-52s %s\n", "router 256/16 Watch Your Norms (norm_k=8, +logits)",
++                    wyn_bad ? "*** NO ***" : "bitwise top-8 + FP64 Eq.4");
++        bad += wyn_bad;
++        cudaFree(d_l); cudaFree(d_i8); cudaFree(d_w8); cudaFree(d_i16); cudaFree(d_w16); cudaFree(d_i16l); cudaFree(d_w16l);
++    }
++
+     // ---- the combine
+     struct Cfg { const char* name; int k; bool shared; int out_off; };
+     const Cfg cfgs[] = {{"k=10 + shared (float4 kernel)", 10, true, 0}, {"k=10 + shared, output misaligned", 10, true, 1},
+-                        {"k=10 without shared", 10, false, 0}, {"k=9 + shared", 9, true, 0}};
++                        {"k=10 without shared", 10, false, 0}, {"k=9 + shared", 9, true, 0},
++                        {"k=16 + shared (float4 kernel)", 16, true, 0}, {"k=16 without shared", 16, false, 0}};
+     const int N = 2048;
+     for (const Cfg& c : cfgs) {
+         int cfg_bad = 0, cases = 0;
+diff --git a/engine/src/prefill/kernels.cu b/engine/src/prefill/kernels.cu
+index a16bd71..eb2765a 100644
+--- a/engine/src/prefill/kernels.cu
++++ b/engine/src/prefill/kernels.cu
+@@ -272,7 +272,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
+ }
+ #if !defined(__HIPCC__)
+ // K9-C2 (189e5109 + 6e5c7019 sm_60 launch_bounds guard): 1-block-per-token deterministic HC write + next norm.
+-template <bool FUSE_INJ, bool FUSE_COMBINE>
++template <bool FUSE_INJ, bool FUSE_COMBINE, int K_EXPERTS = KU>
+ #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+ __global__ void __launch_bounds__(256) gr_write_norm_rs_tok_kernel(
+ #else
+@@ -299,8 +299,8 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
+     __shared__ float sh[32];
+     __shared__ __align__(16) float xs[N];
+     __shared__ float s_sc[HC];
+-    __shared__ int64_t s_row[FUSE_COMBINE ? KU : 1];
+-    __shared__ float s_w[FUSE_COMBINE ? KU : 1];
++    __shared__ int64_t s_row[FUSE_COMBINE ? K_EXPERTS : 1];
++    __shared__ float s_w[FUSE_COMBINE ? K_EXPERTS : 1];
+     __shared__ float s_sg;
+     __shared__ float inj_sh[FUSE_INJ ? HC : 1][8];
+ 
+@@ -309,9 +309,9 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
+ 
+     if (tid < HC) s_sc[tid] = 2.0f * sigm(inj[t * inj_ld + tid] / (float) HC);
+     if constexpr (FUSE_COMBINE) {
+-        if (tid < KU) {
+-            s_row[tid] = (int64_t) slot[t * KU + tid];
+-            s_w[tid] = moe_w[t * KU + tid];
++        if (tid < K_EXPERTS) {
++            s_row[tid] = (int64_t) slot[t * K_EXPERTS + tid];
++            s_w[tid] = moe_w[t * K_EXPERTS + tid];
+         }
+         if (tid == 0) s_sg = sigm(sg[t]);
+     }
+@@ -337,12 +337,12 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
+                 }
+             }
+         };
+-        if constexpr (GRW_PER4 <= 2) {
++        if constexpr (GRW_PER4 <= 2 && K_EXPERTS <= 8) {
+ #pragma unroll
+-            for (int e = 0; e < KU; ++e) accum_expert(e);
++            for (int e = 0; e < K_EXPERTS; ++e) accum_expert(e);
+         } else {
+ #pragma unroll 1
+-            for (int e = 0; e < KU; ++e) accum_expert(e);
++            for (int e = 0; e < K_EXPERTS; ++e) accum_expert(e);
+         }
+         const float g = s_sg;
+         const float4* sh4 = reinterpret_cast<const float4*>(shared + t * N);
+@@ -2643,9 +2643,10 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
+ }
+ 
+ // ---------------------------------------------------------------- MoE
+-template <int REG>
++template <int REG, int K_EXPERTS = KU, int NORM_K = K_EXPERTS>
+ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
+                              int64_t T) {
++    static_assert(K_EXPERTS <= 32 && NORM_K >= 1 && NORM_K <= K_EXPERTS, "route_kernel: 1 <= NORM_K <= K_EXPERTS <= 32");
+     const int64_t t = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+     if (t >= T) return;
+     const int lane = threadIdx.x & 31;
+@@ -2665,8 +2666,7 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
+     for (int i = 0; i < REG; ++i) { v[i] *= rcp; if (isnan(v[i])) v[i] = -FLT_MAX; }
+     float selected = 0.0f, selected_sum = 0.0f;
+     int sel_id = 0;
+-#pragma unroll
+-    for (int rank = 0; rank < KU; ++rank) {
++    auto pick_rank = [&](int rank) {
+         float best = v[0];
+         int ex = lane;
+ #pragma unroll
+@@ -2681,14 +2681,25 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
+             const int idx = ex >> 5;
+ #pragma unroll
+             for (int i = 0; i < REG; ++i) if (i == idx) v[i] = -INFINITY;
+-            selected_sum += best;
++            if constexpr (NORM_K < K_EXPERTS) {
++                if (rank < NORM_K) selected_sum += best;
++            } else {
++                selected_sum += best;
++            }
+         }
+         if (rank == lane) { selected = best; sel_id = ex; }
++    };
++    if constexpr (K_EXPERTS <= 8) {
++#pragma unroll
++        for (int rank = 0; rank < K_EXPERTS; ++rank) pick_rank(rank);
++    } else {
++#pragma unroll 1
++        for (int rank = 0; rank < K_EXPERTS; ++rank) pick_rank(rank);
+     }
+     selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
+-    if (lane < KU) {
+-        ids[t * KU + lane] = sel_id;
+-        wout[t * KU + lane] = selected / selected_sum;
++    if (lane < K_EXPERTS) {
++        ids[t * K_EXPERTS + lane] = sel_id;
++        wout[t * K_EXPERTS + lane] = selected / selected_sum;
+     }
+ }
+ // Strata blob: gate/up codes [2 F][E / 4 B], down codes [E][F / 4 B], gate/up scales [2 F][E / 64] f16, down scales [E][F / 64] f16
+@@ -2767,22 +2778,22 @@ __global__ void gather_rows16_kernel(const uint16_t* __restrict__ x, const int32
+ __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                    const float* __restrict__ w, const float* __restrict__ shared,
+                                    const float* __restrict__ sg, float* __restrict__ bo, int64_t T,
+-                                   const float* __restrict__ row_sd) {
++                                   const float* __restrict__ row_sd, int k_used) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= T * N) return;
+     const int64_t t = i / N, d = i % N;
+     float s = 0.0f;
+-#pragma unroll
+-    for (int k = 0; k < KU; ++k) {
+-        const int64_t r = slot[t * KU + k];
++    for (int k = 0; k < k_used; ++k) {
++        const int64_t r = slot[t * k_used + k];
+         const float v = row_sd ? Dm[r * N + d] * row_sd[r] : Dm[r * N + d];   // the product scale_down_rows stored
+-        s = fmaf(w[t * KU + k], v, s);
++        s = fmaf(w[t * k_used + k], v, s);
+     }
+     bo[i] = s + shared[i] * sigm(sg[t]);
+ }
+ 
+ // W (X5): four columns per thread, one float4 load per slot; the per-element expression and the k order are unchanged
+ // (bitwise equal to moe_combine_kernel). Needs 16-byte aligned Dm / shared / bo (N * 4 bytes per row is a multiple of 16).
++template <int K_EXPERTS = KU>
+ __global__ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                     const float* __restrict__ w, const float4* __restrict__ shared,
+                                     const float* __restrict__ sg, float4* __restrict__ bo, int64_t T,
+@@ -2791,22 +2802,38 @@ __global__ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t*
+     if (i >= T * (N / 4)) return;
+     const int64_t t = i / (N / 4), d = (i % (N / 4)) * 4;
+     float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+-    float4 v[KU];
+-    float ww[KU];
+-#pragma unroll
+-    for (int k = 0; k < KU; ++k) {
+-        ww[k] = w[t * KU + k];
+-        const int64_t r = slot[t * KU + k];
+-        v[k] = *reinterpret_cast<const float4*>(Dm + r * N + d);
+-        if (row_sd) {   // NVFP4 in MMQ: the row's s_down, as moe_combine_kernel applies it
+-            const float sd = row_sd[r];
+-            v[k] = make_float4(v[k].x * sd, v[k].y * sd, v[k].z * sd, v[k].w * sd);
++    if constexpr (K_EXPERTS <= 10) {
++        float4 v[K_EXPERTS];
++        float ww[K_EXPERTS];
++#pragma unroll
++        for (int k = 0; k < K_EXPERTS; ++k) {
++            ww[k] = w[t * K_EXPERTS + k];
++            const int64_t r = slot[t * K_EXPERTS + k];
++            v[k] = *reinterpret_cast<const float4*>(Dm + r * N + d);
++            if (row_sd) {   // NVFP4 in MMQ: the row's s_down, as moe_combine_kernel applies it
++                const float sd = row_sd[r];
++                v[k] = make_float4(v[k].x * sd, v[k].y * sd, v[k].z * sd, v[k].w * sd);
++            }
+         }
+-    }
+ #pragma unroll
+-    for (int k = 0; k < KU; ++k) {
+-        s.x = fmaf(ww[k], v[k].x, s.x); s.y = fmaf(ww[k], v[k].y, s.y);
+-        s.z = fmaf(ww[k], v[k].z, s.z); s.w = fmaf(ww[k], v[k].w, s.w);
++        for (int k = 0; k < K_EXPERTS; ++k) {
++            s.x = fmaf(ww[k], v[k].x, s.x); s.y = fmaf(ww[k], v[k].y, s.y);
++            s.z = fmaf(ww[k], v[k].z, s.z); s.w = fmaf(ww[k], v[k].w, s.w);
++        }
++    } else {
++        // Streaming accumulation for K_EXPERTS > 10 (e.g. Top-K 16): avoids 64+ register pressure / sm_60 spills
++        // while keeping the exact same k = 0..K_EXPERTS-1 fmaf order.
++        for (int k = 0; k < K_EXPERTS; ++k) {
++            const float ww = w[t * K_EXPERTS + k];
++            const int64_t r = slot[t * K_EXPERTS + k];
++            float4 v = *reinterpret_cast<const float4*>(Dm + r * N + d);
++            if (row_sd) {
++                const float sd = row_sd[r];
++                v = make_float4(v.x * sd, v.y * sd, v.z * sd, v.w * sd);
++            }
++            s.x = fmaf(ww, v.x, s.x); s.y = fmaf(ww, v.y, s.y);
++            s.z = fmaf(ww, v.z, s.z); s.w = fmaf(ww, v.w, s.w);
++        }
+     }
+     const float g = sigm(sg[t]);
+     const float4 sh = shared[i];
+@@ -2815,27 +2842,40 @@ __global__ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t*
+ 
+ // moe_combine4_kernel with the expert rows as FP16 (fused::dm_f16_used(): the down kernels wrote 2,560 halves a row): the same fmaf order, the rows
+ // widened to FP32 first.  Half the bytes of the layer's rows, read once.  (Round 0215, from the Strix dm16 patch.)
++template <int K_EXPERTS = KU>
+ __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                      const float* __restrict__ w, const float4* __restrict__ shared,
+                                      const float* __restrict__ sg, float4* __restrict__ bo, int64_t T) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // float4 index
+     if (i >= T * (N / 4)) return;
+     const int64_t t = i / (N / 4), d = (i % (N / 4)) * 4;
+-    uint2 raw[KU];
+-    float ww[KU];
+-#pragma unroll
+-    for (int k = 0; k < KU; ++k) {
+-        ww[k] = w[t * KU + k];
+-        const int64_t r = slot[t * KU + k];
+-        raw[k] = *reinterpret_cast<const uint2*>(Dm + r * N + d);
+-    }
+     float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    if constexpr (K_EXPERTS <= 10) {
++        uint2 raw[K_EXPERTS];
++        float ww[K_EXPERTS];
++#pragma unroll
++        for (int k = 0; k < K_EXPERTS; ++k) {
++            ww[k] = w[t * K_EXPERTS + k];
++            const int64_t r = slot[t * K_EXPERTS + k];
++            raw[k] = *reinterpret_cast<const uint2*>(Dm + r * N + d);
++        }
+ #pragma unroll
+-    for (int k = 0; k < KU; ++k) {
+-        const float a = __half2float(__ushort_as_half((unsigned short) (raw[k].x & 0xffffu))), b = __half2float(__ushort_as_half((unsigned short) (raw[k].x >> 16)));
+-        const float c = __half2float(__ushort_as_half((unsigned short) (raw[k].y & 0xffffu))), e = __half2float(__ushort_as_half((unsigned short) (raw[k].y >> 16)));
+-        s.x = fmaf(ww[k], a, s.x); s.y = fmaf(ww[k], b, s.y);
+-        s.z = fmaf(ww[k], c, s.z); s.w = fmaf(ww[k], e, s.w);
++        for (int k = 0; k < K_EXPERTS; ++k) {
++            const float a = __half2float(__ushort_as_half((unsigned short) (raw[k].x & 0xffffu))), b = __half2float(__ushort_as_half((unsigned short) (raw[k].x >> 16)));
++            const float c = __half2float(__ushort_as_half((unsigned short) (raw[k].y & 0xffffu))), e = __half2float(__ushort_as_half((unsigned short) (raw[k].y >> 16)));
++            s.x = fmaf(ww[k], a, s.x); s.y = fmaf(ww[k], b, s.y);
++            s.z = fmaf(ww[k], c, s.z); s.w = fmaf(ww[k], e, s.w);
++        }
++    } else {
++        for (int k = 0; k < K_EXPERTS; ++k) {
++            const float ww = w[t * K_EXPERTS + k];
++            const int64_t r = slot[t * K_EXPERTS + k];
++            const uint2 raw = *reinterpret_cast<const uint2*>(Dm + r * N + d);
++            const float a = __half2float(__ushort_as_half((unsigned short) (raw.x & 0xffffu))), b = __half2float(__ushort_as_half((unsigned short) (raw.x >> 16)));
++            const float c = __half2float(__ushort_as_half((unsigned short) (raw.y & 0xffffu))), e = __half2float(__ushort_as_half((unsigned short) (raw.y >> 16)));
++            s.x = fmaf(ww, a, s.x); s.y = fmaf(ww, b, s.y);
++            s.z = fmaf(ww, c, s.z); s.w = fmaf(ww, e, s.w);
++        }
+     }
+     const float g = sigm(sg[t]);
+     const float4 sh = shared[i];
+@@ -3437,22 +3477,31 @@ bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_
+ bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot, const float* w, const float* shared,
+                                   const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                   float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
+-                                  uint16_t* xn16_lo, int64_t ldx, bool f16img) {
++                                  uint16_t* xn16_lo, int64_t ldx, bool f16img, int k_used) {
+ #if defined(__HIPCC__)
+     (void) R; (void) Dm; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
+     (void) w_norm_next; (void) eps; (void) rs; (void) xn16; (void) T; (void) stream; (void) xn16_lo; (void) ldx;
+-    (void) f16img;
++    (void) f16img; (void) k_used;
+     return false;
+ #else
+     if (T <= 0) return false;
++    const int eff_k = k_used > 0 ? k_used : KU;
+     const int64_t eff_ldx = ldx ? ldx : D;
+     if constexpr ((N & 3) != 0) return false;
+     if ((eff_ldx & 3) != 0 ||
+         (((uintptr_t) R | (uintptr_t) Dm | (uintptr_t) shared | (uintptr_t) w_norm_next) & 15u) != 0 ||
+         (((uintptr_t) xn16) & 7u) != 0 || (xn16_lo != nullptr && (((uintptr_t) xn16_lo) & 7u) != 0)) return false;
+-    gr_write_norm_rs_tok_kernel<false, true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+-        R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr,
+-        eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
++    if (eff_k == KU) {
++        gr_write_norm_rs_tok_kernel<false, true, KU><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
++            R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr,
++            eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
++    } else if (KU == 8 && eff_k == 16) {
++        gr_write_norm_rs_tok_kernel<false, true, 16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
++            R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr,
++            eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
++    } else {
++        return false;
++    }
+     check("gr_combine_f32_write_norm_rs");
+     return true;
+ #endif
+@@ -3461,22 +3510,31 @@ bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_
+                                          const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                          const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
+                                          uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
+-                                         uint16_t* xn16_lo, int64_t ldx, bool f16img) {
++                                         uint16_t* xn16_lo, int64_t ldx, bool f16img, int k_used) {
+ #if defined(__HIPCC__)
+     (void) R; (void) Dm; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
+     (void) w_norm_next; (void) w_inj_next; (void) eps; (void) rs; (void) xn16; (void) inj_next_out; (void) T;
+-    (void) stream; (void) xn16_lo; (void) ldx; (void) f16img;
++    (void) stream; (void) xn16_lo; (void) ldx; (void) f16img; (void) k_used;
+     return false;
+ #else
+     if (T <= 0 || w_inj_next == nullptr || inj_next_out == nullptr || f16img || xn16_lo != nullptr) return false;
++    const int eff_k = k_used > 0 ? k_used : KU;
+     const int64_t eff_ldx = ldx ? ldx : D;
+     if constexpr ((N & 3) != 0) return false;
+     if ((eff_ldx & 3) != 0 ||
+         (((uintptr_t) R | (uintptr_t) Dm | (uintptr_t) shared | (uintptr_t) w_norm_next) & 15u) != 0 ||
+         (((uintptr_t) xn16 | (uintptr_t) w_inj_next) & 7u) != 0) return false;
+-    gr_write_norm_rs_tok_kernel<true, true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+-        R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next,
+-        eps, rs, xn16, nullptr, inj_next_out, eff_ldx, 0);
++    if (eff_k == KU) {
++        gr_write_norm_rs_tok_kernel<true, true, KU><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
++            R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next,
++            eps, rs, xn16, nullptr, inj_next_out, eff_ldx, 0);
++    } else if (KU == 8 && eff_k == 16) {
++        gr_write_norm_rs_tok_kernel<true, true, 16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
++            R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next,
++            eps, rs, xn16, nullptr, inj_next_out, eff_ldx, 0);
++    } else {
++        return false;
++    }
+     check("gr_combine_f32_write_norm_rs_inject");
+     return true;
+ #endif
+@@ -3807,13 +3865,20 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate,
+     gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, nullptr, nullptr, 0.0f, y, nullptr, T,
+                         stream, 0, /*with_out=*/false);
+ }
+-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
+-    if (n_expert == 512)
+-        route_kernel<16><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+-    else if (n_expert == 256)
+-        route_kernel<8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
++void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream,
++           int k_used, int norm_k) {
++    const int eff_k = k_used > 0 ? k_used : KU;
++    const int eff_norm_k = norm_k > 0 ? norm_k : eff_k;
++    if (n_expert == 512 && eff_k == KU && eff_norm_k == KU)
++        route_kernel<16, KU, KU><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
++    else if (n_expert == 256 && eff_k == KU && eff_norm_k == KU)
++        route_kernel<8, KU, KU><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
++    else if (n_expert == 256 && KU == 8 && eff_k == 16 && eff_norm_k == 8)
++        route_kernel<8, 16, 8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
++    else if (n_expert == 256 && KU == 8 && eff_k == 16 && eff_norm_k == 16)
++        route_kernel<8, 16, 16><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+     else
+-        strata::kernels::router_top10(logits, (int) T, (int) n_expert, KU, ids, weights, stream);
++        strata::kernels::router_top10(logits, (int) T, (int) n_expert, eff_k, ids, weights, stream);
+     check("route");
+ }
+ void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
+@@ -3910,39 +3975,38 @@ namespace {
+ __global__ void moe_combine_peer_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                         const float* __restrict__ w, const float* __restrict__ shared,
+                                         const float* __restrict__ sg, const float* __restrict__ peer, int64_t rows_local,
+-                                        float* __restrict__ bo, int64_t T) {
++                                        float* __restrict__ bo, int64_t T, int k_used) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= T * N) return;
+     const int64_t t = i / N, d = i % N;
+     float s = 0.0f;
+-#pragma unroll
+-    for (int k = 0; k < KU; ++k) {
+-        const int32_t r = slot[t * KU + k];
+-        if (r < rows_local) s = fmaf(w[t * KU + k], Dm[(int64_t) r * N + d], s);
++    for (int k = 0; k < k_used; ++k) {
++        const int32_t r = slot[t * k_used + k];
++        if (r < rows_local) s = fmaf(w[t * k_used + k], Dm[(int64_t) r * N + d], s);
+     }
+     bo[i] = (s + peer[i]) + shared[i] * sigm(sg[t]);
+ }
+ __global__ void peer_scatter_add_kernel(float* __restrict__ sum, const float* __restrict__ rows,
+-                                        const float* __restrict__ wk, const int32_t* __restrict__ pair, int64_t n) {
++                                        const float* __restrict__ wk, const int32_t* __restrict__ pair, int64_t n,
++                                        int k_used) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= n * N) return;
+     const int64_t r = i / N, d = i % N;
+     const int32_t p = pair[r];
+-    float* o = sum + (int64_t) (p / KU) * N + d;
++    float* o = sum + (int64_t) (p / k_used) * N + d;
+     *o = fmaf(wk[p], rows[i], *o);
+ }
+ __global__ void moe_combine_peer16_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                           const float* __restrict__ w, const float* __restrict__ shared,
+                                           const float* __restrict__ sg, const uint16_t* __restrict__ peer16,
+-                                          int64_t rows_local, float* __restrict__ bo, int64_t T) {
++                                          int64_t rows_local, float* __restrict__ bo, int64_t T, int k_used) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= T * N) return;
+     const int64_t t = i / N, d = i % N;
+     float s = 0.0f;
+-#pragma unroll
+-    for (int k = 0; k < KU; ++k) {
+-        const int32_t r = slot[t * KU + k];
+-        if (r < rows_local) s = fmaf(w[t * KU + k], Dm[(int64_t) r * N + d], s);
++    for (int k = 0; k < k_used; ++k) {
++        const int32_t r = slot[t * k_used + k];
++        if (r < rows_local) s = fmaf(w[t * k_used + k], Dm[(int64_t) r * N + d], s);
+     }
+     bo[i] = (s + __half2float(__ushort_as_half(peer16[i]))) + shared[i] * sigm(sg[t]);
+ }
+@@ -3976,9 +4040,10 @@ __global__ void f16_to_f32_wide_kernel(float4* __restrict__ dst, const uint4* __
+ }
+ }  // namespace
+ void moe_combine_peer16(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
+-                        const uint16_t* peer16, int64_t rows_local, float* bo, int64_t T, void* stream) {
++                        const uint16_t* peer16, int64_t rows_local, float* bo, int64_t T, void* stream, int k_used) {
++    const int eff_k = k_used > 0 ? k_used : KU;
+     moe_combine_peer16_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, peer16,
+-                                                                                      rows_local, bo, T);
++                                                                                      rows_local, bo, T, eff_k);
+     check("moe_combine_peer16");
+ }
+ void peer_gather_add(float* sum, const float* rows, int64_t r0, const float* wk, const int32_t* pair, const int32_t* tok,
+@@ -4000,34 +4065,55 @@ void f16_to_f32_wide(float* dst, const uint16_t* src, int64_t n, void* stream) {
+     check("f16_to_f32_wide");
+ }
+ void moe_combine_peer(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
+-                      const float* peer, int64_t rows_local, float* bo, int64_t T, void* stream) {
++                      const float* peer, int64_t rows_local, float* bo, int64_t T, void* stream, int k_used) {
++    const int eff_k = k_used > 0 ? k_used : KU;
+     moe_combine_peer_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, peer, rows_local,
+-                                                                                    bo, T);
++                                                                                    bo, T, eff_k);
+     check("moe_combine_peer");
+ }
+-void peer_scatter_add(float* sum, const float* rows, const float* wk, const int32_t* pair, int64_t n, void* stream) {
++void peer_scatter_add(float* sum, const float* rows, const float* wk, const int32_t* pair, int64_t n, void* stream,
++                      int k_used) {
+     if (n <= 0) return;
+-    peer_scatter_add_kernel<<<blocks_for(n * N), 256, 0, (cudaStream_t) stream>>>(sum, rows, wk, pair, n);
++    const int eff_k = k_used > 0 ? k_used : KU;
++    peer_scatter_add_kernel<<<blocks_for(n * N), 256, 0, (cudaStream_t) stream>>>(sum, rows, wk, pair, n, eff_k);
+     check("peer_scatter_add");
+ }
+ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
+-                 int64_t T, void* stream, const float* row_sd) {
++                 int64_t T, void* stream, const float* row_sd, int k_used) {
++    const int eff_k = k_used > 0 ? k_used : KU;
+ #ifndef STRATA_W_NO_COMB
+     if (((reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(shared) | reinterpret_cast<uintptr_t>(bo)) & 15) == 0) {
+-        moe_combine4_kernel<<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
+-            Dm, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T, row_sd);
+-        check("moe_combine");
+-        return;
++        if (eff_k == KU) {
++            moe_combine4_kernel<KU><<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
++                Dm, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T, row_sd);
++            check("moe_combine");
++            return;
++        }
++        if (KU == 8 && eff_k == 16) {
++            moe_combine4_kernel<16><<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
++                Dm, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T, row_sd);
++            check("moe_combine");
++            return;
++        }
+     }
+ #endif
+-    moe_combine_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, row_sd);
++    moe_combine_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, row_sd, eff_k);
+     check("moe_combine");
+ }
+ void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo, int64_t T,
+-                   void* stream) {
++                   void* stream, int k_used) {
+     if (T <= 0) return;
+-    moe_combine16_kernel<<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
+-        Dm16, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T);
++    const int eff_k = k_used > 0 ? k_used : KU;
++    if (eff_k == KU) {
++        moe_combine16_kernel<KU><<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
++            Dm16, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T);
++    } else if (KU == 8 && eff_k == 16) {
++        moe_combine16_kernel<16><<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
++            Dm16, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T);
++    } else {
++        std::fprintf(stderr, "strata prefill: moe_combine16: unsupported k_used=%d\n", eff_k);
++        std::exit(1);
++    }
+     check("moe_combine16");
+ }
+ void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream) {
+diff --git a/engine/src/prefill/lm_kernels_parity.cu b/engine/src/prefill/lm_kernels_parity.cu
+index eea3f7d..03335e8 100644
+--- a/engine/src/prefill/lm_kernels_parity.cu
++++ b/engine/src/prefill/lm_kernels_parity.cu
+@@ -245,10 +245,10 @@ void check_write_tok(int64_t T, int64_t ldx, uint32_t seed) {
+     cudaFree(d_in1); cudaFree(d_in2);
+ }
+ 
+-void check_combine_write(int64_t T, int64_t ldx, uint32_t seed) {
++void check_combine_write(int64_t T, int64_t ldx, uint32_t seed, int k_used = KU) {
+     std::mt19937 g(seed);
+     std::normal_distribution<float> nd(0.0f, 1.0f);
+-    const int64_t rows = T * KU;
++    const int64_t rows = T * k_used;
+     std::vector<float> Dm_f32((size_t) rows * N);
+     for (size_t i = 0; i < Dm_f32.size(); ++i) Dm_f32[i] = nd(g) * 0.5f;
+     std::vector<int32_t> slot((size_t) rows);
+@@ -285,14 +285,14 @@ void check_combine_write(int64_t T, int64_t ldx, uint32_t seed) {
+     cudaMemset(d_x1, 0, (size_t) T * ldx * 2);
+     cudaMemset(d_x2, 0, (size_t) T * ldx * 2);
+ 
+-    strata::prefill::moe_combine(d_Dm32, d_slot, d_mw, d_sh, d_sg, d_bo_ref, T, nullptr);
++    strata::prefill::moe_combine(d_Dm32, d_slot, d_mw, d_sh, d_sg, d_bo_ref, T, nullptr, nullptr, k_used);
+     strata::prefill::gr_write(d_Rref, d_bo_ref, d_inj, HC, T, nullptr);
+     strata::prefill::gr_norm_rs(d_Rref, d_wn, eps, d_rs_ref, d_x_ref, T, nullptr, nullptr, ldx, false);
+ 
+     const bool ok1 = strata::prefill::gr_combine_f32_write_norm_rs(
+-        d_R1, d_Dm32, d_slot, d_mw, d_sh, d_sg, d_inj, HC, d_wn, eps, d_rs1, d_x1, T, nullptr, nullptr, ldx, false);
++        d_R1, d_Dm32, d_slot, d_mw, d_sh, d_sg, d_inj, HC, d_wn, eps, d_rs1, d_x1, T, nullptr, nullptr, ldx, false, k_used);
+     const bool ok2 = strata::prefill::gr_combine_f32_write_norm_rs_inject(
+-        d_R2, d_Dm32, d_slot, d_mw, d_sh, d_sg, d_inj, HC, d_wn, d_wi, eps, d_rs2, d_x2, d_in1, T, nullptr, nullptr, ldx, false);
++        d_R2, d_Dm32, d_slot, d_mw, d_sh, d_sg, d_inj, HC, d_wn, d_wi, eps, d_rs2, d_x2, d_in1, T, nullptr, nullptr, ldx, false, k_used);
+     ck(cudaDeviceSynchronize(), "combine_write sync1");
+ 
+     std::vector<float> R_ref(R0.size()), R1(R0.size()), R2(R0.size());
+@@ -312,7 +312,7 @@ void check_combine_write(int64_t T, int64_t ldx, uint32_t seed) {
+ 
+     up(d_R2, R0);
+     const bool ok3 = strata::prefill::gr_combine_f32_write_norm_rs_inject(
+-        d_R2, d_Dm32, d_slot, d_mw, d_sh, d_sg, d_inj, HC, d_wn, d_wi, eps, d_rs2, d_x2, d_in2, T, nullptr, nullptr, ldx, false);
++        d_R2, d_Dm32, d_slot, d_mw, d_sh, d_sg, d_inj, HC, d_wn, d_wi, eps, d_rs2, d_x2, d_in2, T, nullptr, nullptr, ldx, false, k_used);
+     ck(cudaDeviceSynchronize(), "combine_write sync2");
+     ck(cudaMemcpy(in2.data(), d_in2, in2.size() * 4, cudaMemcpyDeviceToHost), "dl");
+ 
+@@ -337,8 +337,8 @@ void check_combine_write(int64_t T, int64_t ldx, uint32_t seed) {
+     }
+     const double rel = max_err / std::max(max_val, 1e-30);
+     const bool ok = bit1 && bit2 && rel < 1e-5;
+-    std::printf("gr_combine_write[f32 ] T=%-5lld ldx=%-5lld: bit=%d bit_inj=%d inj_rel=%.2e %s\n",
+-                (long long) T, (long long) ldx, (int) bit1, (int) bit2, rel, ok ? "ok" : "FAIL");
++    std::printf("gr_combine_write[f32 k=%d] T=%-5lld ldx=%-5lld: bit=%d bit_inj=%d inj_rel=%.2e %s\n",
++                k_used, (long long) T, (long long) ldx, (int) bit1, (int) bit2, rel, ok ? "ok" : "FAIL");
+     fails += ok ? 0 : 1;
+ 
+     cudaFree(d_Dm32); cudaFree(d_mw); cudaFree(d_slot); cudaFree(d_sh); cudaFree(d_sg);
+@@ -400,6 +400,10 @@ int main() {
+     check_combine_write(64, D, 21);
+     check_combine_write(513, D + 64, 22);
+     check_combine_write(2048, D + 64, 23);
++    if constexpr (KU == 8) {
++        check_combine_write(64, D, 24, 16);
++        check_combine_write(513, D + 64, 25, 16);
++    }
+     check_bf16_dot(64, 31);
+     check_bf16_dot(513, 32);
+ #endif
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index 6d85a4c..102897a 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -48,6 +48,7 @@
+ #include "strata/core/layout.hpp"
+ #include "strata/kernels/cpu/expert.hpp"
+ #include "strata/kernels/native_qsa.hpp"
++#include "strata/kernels/native_router.hpp"
+ #include "strata/kernels/cpu/native_expert.hpp"
+ #include "strata/kernels/cpu/pool.hpp"
+ #include "strata/kernels/native_qsa_indexer.hpp"
+@@ -310,7 +311,11 @@ namespace {
+ using Clock = std::chrono::steady_clock;
+ constexpr float EPS = 1e-6f;
+ // the shape the engine is compiled for (include/strata/core/geometry.hpp; -DSTRATA_GEOMETRY picks it)
+-constexpr int64_t N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc, D = N * HC, LR = strata::core::kCompiledGeometry.hc_lr, K = strata::core::kCompiledGeometry.n_expert_used, NE = strata::core::kCompiledGeometry.n_expert;
++constexpr int64_t N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc, D = N * HC, LR = strata::core::kCompiledGeometry.hc_lr, NE = strata::core::kCompiledGeometry.n_expert;
++inline int64_t eff_k() {
++    const int ov = strata::kernels::native_router_topk_override();
++    return ov > 0 ? (int64_t) ov : strata::core::kCompiledGeometry.n_expert_used;
++}
+ constexpr int64_t C = strata::core::kCompiledGeometry.ssm_conv_channels, ZV = strata::core::kCompiledGeometry.ssm_value_dim, HV = strata::core::kCompiledGeometry.ssm_v_heads;
+ // widths the buffers and kernel arguments below are written in (int, as the literals they replace were)
+ constexpr int kEmbd = (int) strata::core::kCompiledGeometry.n_embd, kFF = (int) strata::core::kCompiledGeometry.n_ff, kFF2 = 2 * kFF;
+@@ -1975,8 +1980,8 @@ I8Count& i8_count() {
+ // copy_i32: an illegal memory access" on a long prompt).  The one size used by carve, bytes_needed_impl and the three
+ // places that write the identity (bind_stage_helper, run_impl, lm_run).  0: the size overflows (carve fails).
+ size_t mmq_ids_rows(size_t T) {
+-    if (T > (size_t) INT64_MAX / (size_t) K) return 0;
+-    return (size_t) mmq::mmq_ids_table_rows((uint64_t) (T * (size_t) K), (uint64_t) T);
++    if (T > (size_t) INT64_MAX / (size_t) eff_k()) return 0;
++    return (size_t) mmq::mmq_ids_table_rows((uint64_t) (T * (size_t) eff_k()), (uint64_t) T);
+ }
+ struct MmqPlan {
+     bool any = false, fallback = true;
+@@ -2267,7 +2272,7 @@ int64_t group_cap_rows(size_t T, int64_t n_expert) {
+     // STRATA_PF_GROUP_CAP=<rows> (a test knob, at least T): a smaller cap, so that most groups run as sub-ranges
+     static const int64_t forced = [] { const char* v = std::getenv("STRATA_PF_GROUP_CAP"); return v ? (int64_t) std::atoll(v) : 0; }();
+     if (forced > 0) return std::max<int64_t>(forced, (int64_t) T);
+-    const int64_t avg = (int64_t) T * K * MMQ_GROUP / std::max<int64_t>(n_expert, 1);
++    const int64_t avg = (int64_t) T * eff_k() * MMQ_GROUP / std::max<int64_t>(n_expert, 1);
+     return ((int64_t) T + 3 * avg + 63) / 64 * 64;
+ }
+ // the bounds table's int32s: the absolute bounds, one relative table per group and, with STRATA_PF_GROUP_SCRATCH, the
+@@ -2365,37 +2370,37 @@ struct MoeBufs { size_t gu, h, xq, hq; };
+ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
+     if (!fused && pf_group_scratch()) {   // GU, H, Hq: one group's rows (Xq keeps every row: gate/up reads the layer's)
+         const size_t gc = (size_t) group_cap_rows(T, n_expert);
+-        return {gc * kFF2, gc * kFF, mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) gc, kFF)};
++        return {gc * kFF2, gc * kFF, mmq::q8_bytes((int64_t) (T * eff_k()), N), mmq::q8_bytes((int64_t) gc, kFF)};
+     }
+-    if (!fused) return {T * K * kFF2, T * K * kFF, mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) (T * K), kFF)};
++    if (!fused) return {T * eff_k() * kFF2, T * eff_k() * kFF, mmq::q8_bytes((int64_t) (T * eff_k()), N), mmq::q8_bytes((int64_t) (T * eff_k()), kFF)};
+     const int64_t tail_tokens = tail >= 0 ? std::min<int64_t>(tail, std::max<int64_t>(stream_all_min() - 1, 0)) : stream_all_min() - 1;
+     const size_t ts = (size_t) std::min<int64_t>((int64_t) T, tail_tokens);   // MMQ's last small chunk
+     // STRATA_PF_P1A=1 (gfx1151 only; on by default on Windows gfx1151) and a pack with P1A layers: H holds FP16 rows (n_ff halves a routed row)
+-    const size_t h_p1a = p1a_pack() ? (T * K * kFF * 2 + 3) / 4 : 0;
+-    return {std::max<size_t>(ts * K * kFF2, (fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4),
+-            std::max<size_t>(std::max<size_t>(ts * K * kFF, (fused::act_bytes((int64_t) (T * K), kFF) + 3) / 4), h_p1a),
+-            std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
+-            mmq::q8_bytes((int64_t) (ts * K), kFF)};
++    const size_t h_p1a = p1a_pack() ? (T * eff_k() * kFF * 2 + 3) / 4 : 0;
++    return {std::max<size_t>(ts * eff_k() * kFF2, (fused::group_bytes((int64_t) (T * eff_k()), (int) n_expert) + 3) / 4),
++            std::max<size_t>(std::max<size_t>(ts * eff_k() * kFF, (fused::act_bytes((int64_t) (T * eff_k()), kFF) + 3) / 4), h_p1a),
++            std::max(mmq::q8_bytes((int64_t) (ts * eff_k()), N), fused::act_bytes((int64_t) T, N)),
++            mmq::q8_bytes((int64_t) (ts * eff_k()), kFF)};
+ }
+ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
+     const MmqPlan& mp = mmq_plan();
+     const MoeBufs mb = moe_bufs(T, n_expert, fused, tail);
+     Alloc a; a.count_only = true; bool ok = true;
+-    a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
+-    a.take<int32_t>(T * K, ok);
++    a.take<float>(T * n_expert, ok); a.take<float>(T * eff_k(), ok); a.take<int32_t>(T * eff_k(), ok); a.take<int32_t>(T * eff_k(), ok);
++    a.take<int32_t>(T * eff_k(), ok);
+     // the FP16 path's Xs / Hh: in a fused layout the tail below the stream floor only (fp16_rows_rule.hpp), like GU / H / Hq above
+     const size_t Tf = (size_t) strata::prefill::fp16_buf_tokens((int64_t) T, fused, stream_all_min());
+-    if (fp16_bufs(mp)) a.take<uint16_t>(Tf * K * N, ok);
++    if (fp16_bufs(mp)) a.take<uint16_t>(Tf * eff_k() * N, ok);
+     a.take<float>(mb.gu, ok);
+-    if (fp16_bufs(mp)) a.take<uint16_t>(Tf * K * kFF, ok);
+-    a.take<float>(T * K * N, ok); a.take<float>(T * kFF, ok);
++    if (fp16_bufs(mp)) a.take<uint16_t>(Tf * eff_k() * kFF, ok);
++    a.take<float>(T * eff_k() * N, ok); a.take<float>(T * kFF, ok);
+     a.take<float>(T * kFF, ok); a.take<uint16_t>(T * kFF, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
+     if (mp.any) {
+         a.take<uint8_t>(mb.xq, ok);
+         a.take<float>(mb.h, ok);
+         a.take<uint8_t>(mb.hq, ok);
+-        a.take<float>(T * K, ok); a.take<float>(T * K, ok); a.take<float>(MMQ_GROUP * 4, ok);
+-        a.take<float>(T * K, ok);
++        a.take<float>(T * eff_k(), ok); a.take<float>(T * eff_k(), ok); a.take<float>(MMQ_GROUP * 4, ok);
++        a.take<float>(T * eff_k(), ok);
+         // APR: the rotated copy of `mixed` for the MMQ path (carve's m.Xr) - it must be counted here too, or the MoE
+         // set outgrows the region `carve` sizes from this, and `init` fails with "do not fit" at any chunk
+         if (strata::kernels::cpu::hadamard_spec().any()) a.take<float>(T * N, ok);
+@@ -2486,7 +2491,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
+ #endif
+     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
+     m.T = chunk; m.cs = (cudaStream_t) stream; m.stats = &stats_;
+-    if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_expert < 1 || ss.k != K) {
++    const bool k_ok = ss.k == eff_k() && (ss.k == strata::core::kCompiledGeometry.n_expert_used ||
++                                          (g.n_expert == 256 && strata::core::kCompiledGeometry.n_expert_used == 8 && ss.k == 16));
++    if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_expert < 1 || !k_ok) {
+         err = "prefill: geometry differs from the artifact's"; return false;
+     }
+     {   // a native pack's experts: this path's expert buffers and products (and so their Hadamard rotations) are
+@@ -2598,13 +2605,13 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
+     }
+     m.steps_host.resize(T * strata::kernels::kStepCount);
+     m.steps_up.init(T * strata::kernels::kStepCount);
+-    m.ids_host.resize(T * K); m.slot_host.resize(T * K); m.src_host.resize(T * K); m.cnt.resize(m.g->n_expert); m.off.resize(m.g->n_expert + 1);
++    m.ids_host.resize(T * eff_k()); m.slot_host.resize(T * eff_k()); m.src_host.resize(T * eff_k()); m.cnt.resize(m.g->n_expert); m.off.resize(m.g->n_expert + 1);
+     {
+         // the routing tables, the MMQ group bounds (bounds_ints: with STRATA_PF_GROUP_SCRATCH, the sub-ranges' tables too);
+         // STRATA_MMQ_WS: the in-place offsets (n_expert int64) and the weight-stationary layers' chunks (4 int32 each,
+         // 16-byte aligned)
+-        const size_t need = 3 * T * K + bounds_ints(m.g->n_expert) +
+-                            (ws::mode() != 0 ? 2 * (size_t) m.g->n_expert + 4 * ws::max_chunks((int64_t) T * K, m.g->n_expert) + 3 : 0);
++        const size_t need = 3 * T * eff_k() + bounds_ints(m.g->n_expert) +
++                            (ws::mode() != 0 ? 2 * (size_t) m.g->n_expert + 4 * ws::max_chunks((int64_t) T * eff_k(), m.g->n_expert) + 3 : 0);
+         const char* gc = std::getenv("STRATA_GROUP_COPY");
+         if (m.grp_n < need && !(gc && gc[0] == '1')) {
+             if (m.grp_host) cudaFreeHost(m.grp_host);
+@@ -2617,7 +2624,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
+                 m.grp_host = (int32_t*) h;
+                 m.grp_dev = (int32_t*) d;
+                 m.grp_n = need;
+-                m.grp_tk = T * K;
++                m.grp_tk = T * eff_k();
+             } else {                              // the copies, as before
+                 if (h) cudaFreeHost(h);
+                 cudaGetLastError();
+@@ -2687,7 +2694,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
+     // large enough and regrows one that is not, as before; a failure here leaves it to the prompt path.
+     if (strata::core::kfd_quiet::load_moves().cpu_share_buffers && T > 0 && cpu_pool_ != nullptr && cpu_share_on()) {
+         const size_t ts = std::min<size_t>(T, (size_t) std::max<int64_t>(cpu_share_max(), 1));
+-        const size_t rows = (size_t) std::min<int64_t>((int64_t) ts * K, (int64_t) strata::kernels::cpu::MAXT * g.n_expert);
++        const size_t rows = (size_t) std::min<int64_t>((int64_t) ts * eff_k(), (int64_t) strata::kernels::cpu::MAXT * g.n_expert);
+         auto pin = [](float*& p, size_t& n, size_t want) {
+             if (p != nullptr) return;
+             if (cudaHostAlloc((void**) &p, want * sizeof(float), cudaHostAllocDefault) == cudaSuccess) {
+@@ -2710,7 +2717,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
+     if (T > 0 && cpu_pool_ != nullptr && cpu_share_on()) {
+         const size_t ts = std::min<size_t>(T, (size_t) std::max<int64_t>(cpu_share_max(), 1));
+         const int64_t nt_cap = std::max<int64_t>(cpu_share_nt(), strata::kernels::cpu::MAXT);
+-        const size_t rows = (size_t) std::min<int64_t>({(int64_t) ts * K, nt_cap * g.n_expert, kShareRowsMax});
++        const size_t rows = (size_t) std::min<int64_t>({(int64_t) ts * eff_k(), nt_cap * g.n_expert, kShareRowsMax});
+         auto pin = [](float*& p, size_t& n, size_t want) {
+             if (p != nullptr && n >= want) return;
+             if (p != nullptr) { cudaFreeHost(p); p = nullptr; n = 0; }
+@@ -2844,14 +2851,14 @@ bool Prefill::carve(size_t T, void* alloc) {
+         m.attn_scratch = b.take<float>((size_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
+         Alloc c;
+         c.base = base; c.cap = region; c.owned = &m.owned;
+-        m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
+-        m.slot_dev = c.take<int32_t>(T * K, ok); m.src_dev = c.take<int32_t>(T * K, ok);
++        m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * eff_k(), ok); m.ids = c.take<int32_t>(T * eff_k(), ok);
++        m.slot_dev = c.take<int32_t>(T * eff_k(), ok); m.src_dev = c.take<int32_t>(T * eff_k(), ok);
+         const MmqPlan& mp = mmq_plan();
+         const size_t Tf = (size_t) strata::prefill::fp16_buf_tokens((int64_t) T, fz, stream_all_min());   // (the tail below the floor in a fused layout: fp16_rows_rule.hpp)
+-        m.Xs = fp16_bufs(mp) ? c.take<uint16_t>(Tf * K * N, ok) : nullptr;
++        m.Xs = fp16_bufs(mp) ? c.take<uint16_t>(Tf * eff_k() * N, ok) : nullptr;
+         m.GU = c.take<float>(mb.gu, ok);
+-        m.Hh = fp16_bufs(mp) ? c.take<uint16_t>(Tf * K * kFF, ok) : nullptr;
+-        m.Dm = c.take<float>(T * K * N, ok);
++        m.Hh = fp16_bufs(mp) ? c.take<uint16_t>(Tf * eff_k() * kFF, ok) : nullptr;
++        m.Dm = c.take<float>(T * eff_k() * N, ok);
+         m.sgate = c.take<float>(T * kFF, ok); m.sup = c.take<float>(T * kFF, ok); m.sh_h = c.take<uint16_t>(T * kFF, ok);
+         m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
+         if (mp.any) {
+@@ -2859,9 +2866,9 @@ bool Prefill::carve(size_t T, void* alloc) {
+             m.H = c.take<float>(mb.h, ok);
+             m.H_bytes = mb.h * sizeof(float);
+             m.Hq = c.take<uint8_t>(mb.hq, ok);
+-            m.Xscale = c.take<float>(T * K, ok); m.Hscale = c.take<float>(T * K, ok);
++            m.Xscale = c.take<float>(T * eff_k(), ok); m.Hscale = c.take<float>(T * eff_k(), ok);
+             m.grp_tail = c.take<float>(MMQ_GROUP * 4, ok);
+-            m.row_sd = c.take<float>(T * K, ok);
++            m.row_sd = c.take<float>(T * eff_k(), ok);
+             // APR: the rotated expert input (only for Hadamard-folded packs)
+             m.Xr = strata::kernels::cpu::hadamard_spec().any() ? c.take<float>(T * N, ok) : nullptr;
+         }
+@@ -2894,7 +2901,7 @@ bool Prefill::carve(size_t T, void* alloc) {
+         m.grp_d = o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL, ok);
+         if (ws::mode() != 0) {   // STRATA_MMQ_WS: the offsets and chunks (bytes_needed_impl takes the same)
+             m.xoff_dev = o.take<int64_t>((size_t) m.g->n_expert, ok);
+-            m.ws_chunks = (ws::Chunk*) o.take<int32_t>(4 * ws::max_chunks((int64_t) T * K, m.g->n_expert), ok);
++            m.ws_chunks = (ws::Chunk*) o.take<int32_t>(4 * ws::max_chunks((int64_t) T * eff_k(), m.g->n_expert), ok);
+         }
+         // (written at every run's start, not here: when serving, these are live expert-cache slots until a request
+         // lends them - a write now would corrupt a resident expert)
+@@ -2956,7 +2963,7 @@ bool Prefill::carve(size_t T, void* alloc) {
+     if (m.group_cap > 0 || hcr) {   // activation evidence: once per layout (a chunk size), what the switches took
+         std::fprintf(stderr, "strata prefill: chunk %zu tokens:%s%s\n", T,
+                      m.group_cap > 0 ? (" STRATA_PF_GROUP_SCRATCH on (GU/H/Hq hold " + std::to_string(m.group_cap) + " rows, not " +
+-                                        std::to_string((long long) (T * K)) + ");").c_str() : "",
++                                        std::to_string((long long) (T * eff_k())) + ");").c_str() : "",
+                      hcr ? " STRATA_PF_HC_REGION on (the hyper-connection read's scratch is in the shared region);" : "");
+     }
+     return ok;
+@@ -3315,7 +3322,7 @@ bool Prefill::bind_stage_helper(int64_t T) {
+         return false;
+     PeerPrefill& P = *m.help_pp;
+     P.T_max = T;
+-    P.cap_rows = T * K;
++    P.cap_rows = T * eff_k();
+     P.G = T;                                  // one expert never has more rows than the chunk has tokens
+     P.mixed = h.mixed;
+     P.Xq_g = h.Xq;                            // the helper's per-layer buffers hold T * K rows: a group's T fit
+@@ -3351,8 +3358,8 @@ bool Prefill::bind_stage_helper(int64_t T) {
+             return true;
+         };
+         size_t bounds_cap = P.host_bounds ? PeerPrefill::kHostBounds : 0;
+-        if (!grow(P.host_x, P.host_x_cap, (size_t) T * N) || !grow(P.host_rows, P.host_rows_cap, (size_t) T * K * N) ||
+-            !grow(P.host_src, P.host_src_cap, (size_t) T * K) || !grow(P.host_bounds, bounds_cap, PeerPrefill::kHostBounds))
++        if (!grow(P.host_x, P.host_x_cap, (size_t) T * N) || !grow(P.host_rows, P.host_rows_cap, (size_t) T * eff_k() * N) ||
++            !grow(P.host_src, P.host_src_cap, (size_t) T * eff_k()) || !grow(P.host_bounds, bounds_cap, PeerPrefill::kHostBounds))
+             return false;
+     }
+     const core::OnDevice on(P.dev);
+@@ -3416,7 +3423,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
+     pp->peer = peer;
+     pp->p2p = peer->p2p();
+     pp->T_max = m.T_max;
+-    pp->cap_rows = std::max<int64_t>(1, std::min<int64_t>(cap_rows, m.T_max * K));
++    pp->cap_rows = std::max<int64_t>(1, std::min<int64_t>(cap_rows, m.T_max * eff_k()));
+     const int64_t R = pp->cap_rows;
+     if (cudaEventCreateWithFlags(&pp->ev_in, cudaEventDisableTiming) != cudaSuccess) { err = "prefill peer: event"; return false; }
+     if (!pp->p2p) {   // the host route's copies on a stream of their own (STRATA_PF_PEER_XSTREAM=0: the compute stream)
+@@ -3455,7 +3462,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
+         pp->compact = (v == nullptr || std::atoi(v) != 0) || !pp->p2p;   // the layer-sized path copies over P2P only
+     }
+     if (pp->compact) {
+-        pp->cap_rows = m.T_max * K;   // no row cap: only the row tables grow with it
++        pp->cap_rows = m.T_max * eff_k();   // no row cap: only the row tables grow with it
+         pp->G = m.T_max;              // one expert never has more rows than the chunk has tokens
+         const int64_t Gr = pp->G;
+ #if defined(STRATA_PF_OWN_ONLY)
+@@ -3523,7 +3530,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
+             pp->tcur.assign((size_t) m.T_max, 0);
+         }
+         pp->sum = (float*) take((size_t) m.T_max * N * 4);
+-        pp->wk = (float*) take((size_t) m.T_max * K * 4);
++        pp->wk = (float*) take((size_t) m.T_max * eff_k() * 4);
+         pp->pair = (int32_t*) take((size_t) Rt * 4);
+     }
+     pp->src = (int32_t*) take((size_t) Rt * 4);
+@@ -3555,7 +3562,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
+         if (pp->f16) host(pp->host_x16, x16_cap, (size_t) m.T_max * N);
+         else host(pp->host_x, pp->host_x_cap, (size_t) m.T_max * N);
+         if (ok && pp->sums) {
+-            host(pp->host_w, w_cap, (size_t) m.T_max * K);
++            host(pp->host_w, w_cap, (size_t) m.T_max * eff_k());
+             if (ok && pp->f16) host(pp->host_sum16, sum16_cap, (size_t) m.T_max * N);
+             else if (ok) host(pp->host_sum, sum_cap, (size_t) m.T_max * N);
+             if (ok) host(pp->host_pair, pair_cap, (size_t) pp->cap_rows);
+@@ -3806,7 +3813,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
+         o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL, ok);
+         if (ws::mode() != 0) {   // carve's STRATA_MMQ_WS offsets and chunks
+             o.take<int64_t>((size_t) g.n_expert, ok);
+-            o.take<int32_t>(4 * ws::max_chunks((int64_t) T * K, g.n_expert), ok);
++            o.take<int32_t>(4 * ws::max_chunks((int64_t) T * eff_k(), g.n_expert), ok);
+         }
+     } else if (i8_wants_identity()) {
+         const size_t ids_rows = mmq_ids_rows(T);
+@@ -5665,7 +5672,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
+                     pt.mark(kPfRouter, cs);
+                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
+-                    route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
++                    const int rk = (int) eff_k();
++                    const int rnk = (rk == 16) ? strata::kernels::native_router_norm_k_override() : 0;
++                    route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs, rk, rnk);
+                     // RESEARCH HOOK (141-research, opt-in, never on by default): STRATA_DBG_FEAT=<file> dumps, per MoE layer and chunk,
+                     // the routed ids + weights (and for the layers in STRATA_DBG_FEAT_LAYERS the router-input hidden state, bf16);
+                     // STRATA_DBG_ROUTE_OVERRIDE=<file> replaces the routing of the layers listed in that file with the file's ids + weights.
+@@ -5691,7 +5700,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                 if (f == nullptr) return mp;
+                                 int32_t h[3];
+                                 while (std::fread(h, 4, 3, f) == 3) {
+-                                    Ovr o; o.ids.resize((size_t) h[2] * K); o.w.resize((size_t) h[2] * K);
++                                    Ovr o; o.ids.resize((size_t) h[2] * eff_k()); o.w.resize((size_t) h[2] * eff_k());
+                                     if (std::fread(o.ids.data(), 4, o.ids.size(), f) != o.ids.size()) break;
+                                     if (std::fread(o.w.data(), 4, o.w.size(), f) != o.w.size()) break;
+                                     mp[{h[0], h[1]}] = std::move(o);
+@@ -5704,7 +5713,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                             posl[l & 63] += T;
+                             cudaStreamSynchronize((cudaStream_t) m.cs);
+                             if (ff != nullptr) {
+-                                std::vector<int32_t> hid((size_t) T * K); std::vector<float> hw((size_t) T * K);
++                                std::vector<int32_t> hid((size_t) T * eff_k()); std::vector<float> hw((size_t) T * eff_k());
+                                 cudaMemcpy(hid.data(), m.ids, hid.size() * 4, cudaMemcpyDeviceToHost);
+                                 cudaMemcpy(hw.data(), m.w, hw.size() * 4, cudaMemcpyDeviceToHost);
+                                 std::vector<uint16_t> ids16(hid.size()), w16(hw.size());
+@@ -5720,9 +5729,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                 }
+                             }
+                             auto it = ovr.find({(int32_t) l, pos});
+-                            if (it != ovr.end() && (int64_t) it->second.ids.size() == T * K) {
+-                                cudaMemcpy(m.ids, it->second.ids.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice);
+-                                cudaMemcpy(m.w, it->second.w.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice);
++                            if (it != ovr.end() && (int64_t) it->second.ids.size() == T * eff_k()) {
++                                cudaMemcpy(m.ids, it->second.ids.data(), (size_t) T * eff_k() * 4, cudaMemcpyHostToDevice);
++                                cudaMemcpy(m.w, it->second.w.data(), (size_t) T * eff_k() * 4, cudaMemcpyHostToDevice);
+                             }
+                         }
+                     }
+@@ -5862,7 +5871,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                         // STRATA_PF_P1A=1 (gfx1151): the layer input's FP16 rows for the P1A kernels (p1a_input keeps nullptr otherwise)
+                         if (fused_nat && !fp4_nat && !fp8_nat) fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
+                         bool p1a_layer = false;
+-                        fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
++                        fused::group(m.ids, T * eff_k(), (int) eff_k(), (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
+                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
+                         // of which at most a third of the ring streamed: the next batch's blobs arrive while one computes.
+                         // An expert the routing did not pick has no tiles; its ring slot is given back with its batch.
+@@ -5910,11 +5919,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                             if (fp4_nat) {
+                                 const auto& f = lay.fmt[(size_t) l];
+                                 const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+-                                fp4_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
++                                fp4_tc::experts(b, ng, (int) m.g->n_expert, T * eff_k(), m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                             } else if (fp8_nat) {
+                                 const auto& f = lay.fmt[(size_t) l];
+                                 const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+-                                fp8_mxf_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
++                                fp8_mxf_tc::experts(b, ng, (int) m.g->n_expert, T * eff_k(), m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                             } else if (fused_nat) {
+                                 fused::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
+                                 const auto& f = lay.fmt[(size_t) l];
+@@ -5922,16 +5931,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                 if (wb) {
+                                     wb->e0 = b.e0;
+                                     wb->e1 = b.e1;
+-                                    fused::experts_native(*wb, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
++                                    fused::experts_native(*wb, ng, (int) m.g->n_expert, T * eff_k(), m.GU, m.Xq, m.src_dev,
+                                                           m.H, m.Dm, m.cs);
+                                 } else {
+-                                    fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
++                                    fused::experts_native(b, ng, (int) m.g->n_expert, T * eff_k(), m.GU, m.Xq, m.src_dev, m.H,
+                                                           m.Dm, m.cs);
+                                 }
+                                 dm16_used = fused::dm_f16_used();
+                                 p1a_layer = p1a_layer || fused::p1a_used();
+                             } else {
+-                                fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
++                                fused::experts(b, (int) m.g->n_expert, T * eff_k(), m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                             }
+                             for (size_t kk = k0; kk < k; ++kk) {
+                                 cudaEventRecord(m.used[kk % (size_t) m.ring], m.cs);
+@@ -5956,8 +5965,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                         int32_t* ids_h = grp_mapped ? m.grp_host : m.ids_host.data();
+                         int32_t* slot_h = grp_mapped ? m.grp_host + m.grp_tk : m.slot_host.data();
+                         int32_t* src_h = grp_mapped ? m.grp_host + 2 * m.grp_tk : m.src_host.data();
+-                        if (grp_mapped) copy_i32(m.grp_dev, m.ids, T * K, m.cs);
+-                        else if (m.up_ring.d2h_sync(m.ids_host.data(), m.ids, (size_t) T * K * 4, m.cs) != cudaSuccess) {
++                        if (grp_mapped) copy_i32(m.grp_dev, m.ids, T * eff_k(), m.cs);
++                        else if (m.up_ring.d2h_sync(m.ids_host.data(), m.ids, (size_t) T * eff_k() * 4, m.cs) != cudaSuccess) {
+                             err = "prefill: the routed ids' download failed";   // #1996
+                             return false;
+                         }
+@@ -6025,9 +6034,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                           l, p0);
+                         cudaStreamSynchronize(m.cs);
+                         core::progress_at("reading the prompt (batched): layer", l, p0);
+-                        if (on_routes) on_routes(l, ids_h, T * K);   // 149-prefetch: the RAM policy's prompt seed
++                        if (on_routes) on_routes(l, ids_h, T * eff_k());   // 149-prefetch: the RAM policy's prompt seed
+                         if (cpu_maybe) {   // the rows buffer, once, at its largest (an expert takes at most MAXT tokens' rows)
+-                            const size_t cap = (size_t) std::min<int64_t>(T * K, (int64_t) strata::kernels::cpu::MAXT * m.g->n_expert) * N;
++                            const size_t cap = (size_t) std::min<int64_t>(T * eff_k(), (int64_t) strata::kernels::cpu::MAXT * m.g->n_expert) * N;
+                             if (m.cpu_rows_n < cap) {
+                                 if (m.cpu_rows) cudaFreeHost(m.cpu_rows);
+                                 m.cpu_rows = nullptr;
+@@ -6088,7 +6097,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                             pt.mark(kPfHostGroup, cs);
+                         }
+                         std::fill(m.cnt.begin(), m.cnt.end(), 0);
+-                        for (int64_t i = 0; i < T * K; ++i) {
++                        for (int64_t i = 0; i < T * eff_k(); ++i) {
+                             const int32_t e = ids_h[(size_t) i];
+                             if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
+                             ++m.cnt[(size_t) e];
+@@ -6146,7 +6155,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                         }
+                         // multi-GPU: the rows of the experts the peer computes go last, as one block [peer_at, T*K)
+                         std::vector<char> on_peer;
+-                        int64_t rows_local = T * K, rows_peer = 0;
++                        int64_t rows_local = T * eff_k(), rows_peer = 0;
+                         if (m.pp && pre_peer) {
+                             on_peer.assign((size_t) m.g->n_expert, 0);
+                             for (int32_t e = 0; e < m.g->n_expert; ++e) {
+@@ -6163,7 +6172,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                 on_peer[(size_t) e] = 1;
+                                 rows_peer += c;
+                             }
+-                            rows_local = T * K - rows_peer;
++                            rows_local = T * eff_k() - rows_peer;
+                         }
+                         // STRATA_PF_PEER_CPU: beside the peer the CPU's block goes before the peer's, which stays the tail
+                         // (its combine takes every row from back_at on); alone, last as before
+@@ -6204,14 +6213,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                             m.off[(size_t) m.g->n_expert] = r;
+                             rows_local -= rows_cpu;
+                         }
+-                        cpu_at = cpu_mid ? rows_local : T * K - rows_cpu;              // the CPU's first row
++                        cpu_at = cpu_mid ? rows_local : T * eff_k() - rows_cpu;              // the CPU's first row
+                         const int64_t peer_at = cpu_mid ? rows_local + rows_cpu : rows_local;       // the peer's first row
+                         std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
+-                        for (int64_t i = 0; i < T * K; ++i) {
++                        for (int64_t i = 0; i < T * eff_k(); ++i) {
+                             const int32_t e = ids_h[(size_t) i];
+                             const int32_t p = fill[(size_t) e]++;
+                             slot_h[(size_t) i] = p;
+-                            src_h[(size_t) p] = (int32_t) (i / K);
++                            src_h[(size_t) p] = (int32_t) (i / eff_k());
+                         }
+                         // the experts, in id order: resident ones from VRAM, the others through the staging ring
+                         std::vector<int32_t> order, order_peer;
+@@ -6250,17 +6259,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                     if (!layer_res || layer_res[(size_t) e] < 0)
+                                         layer_pin[(size_t) e] = m.src->pinned(l, e) ? 1 : 0;
+                             }
+-                            detail::mmq_resident_sort_rows(ids_h, T * K, (int32_t) K, m.cnt, m.off, order, slot_h, src_h,
++                            detail::mmq_resident_sort_rows(ids_h, T * eff_k(), (int32_t) eff_k(), m.cnt, m.off, order, slot_h, src_h,
+                                                            detail::mmq_resident_sort_span(order.size(), MMQ_GROUP, sort_full),
+                                                            tier_sort ? layer_res : nullptr,
+                                                            layer_pin.empty() ? nullptr : layer_pin.data());
+                         }
+                         if (grp_mapped) {
+-                            copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);
+-                            copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, T * K, m.cs);
++                            copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * eff_k(), m.cs);
++                            copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, T * eff_k(), m.cs);
+                         } else {
+-                            if (m.up_ring.h2d(m.slot_dev, m.slot_host.data(), (size_t) T * K * 4, m.cs) != cudaSuccess ||   // #1996
+-                                m.up_ring.h2d(m.src_dev, m.src_host.data(), (size_t) T * K * 4, m.cs) != cudaSuccess) {
++                            if (m.up_ring.h2d(m.slot_dev, m.slot_host.data(), (size_t) T * eff_k() * 4, m.cs) != cudaSuccess ||   // #1996
++                                m.up_ring.h2d(m.src_dev, m.src_host.data(), (size_t) T * eff_k() * 4, m.cs) != cudaSuccess) {
+                                 err = "prefill: the routing tables' upload failed";
+                                 return false;
+                             }
+@@ -6283,10 +6292,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                             cudaStreamSynchronize(m.cs);
+                             const std::string dump_path = dump_all ? std::string(dump_moe) + ".L" + std::to_string(l) : std::string(dump_moe);
+                             if (std::FILE* f = std::fopen(dump_path.c_str(), "wb")) {
+-                                const int64_t hdr[3] = {(int64_t) T, (int64_t) N, (int64_t) K};
++                                const int64_t hdr[3] = {(int64_t) T, (int64_t) N, (int64_t) eff_k()};
+                                 std::fwrite(hdr, sizeof hdr, 1, f);
+                                 std::fwrite(x.data(), sizeof(float), x.size(), f);
+-                                std::fwrite(ids_h, sizeof(int32_t), (size_t) (T * K), f);
++                                std::fwrite(ids_h, sizeof(int32_t), (size_t) (T * eff_k()), f);
+                                 std::fclose(f);
+                             }
+                         }
+@@ -6565,8 +6574,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                             // (slot_dev, the inverse of src_dev).
+                             // NVFP4 w4a4 activations carry a per-row scale (Xscale): that mode keeps the gather.
+                             if (wmma_l) {   // FP16 rows (pf_wmma); APR: Hadamard-folded gate/up take H, rotated in fp16 storage as the FP16 path does
+-                                gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
+-                                if (had_gu) strata::kernels::hadamard_rows_f16(m.Xs, T * K, N, had_block, had_sx, m.cs);
++                                gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * eff_k(), N, m.cs);
++                                if (had_gu) strata::kernels::hadamard_rows_f16(m.Xs, T * eff_k(), N, had_block, had_sx, m.cs);
+                             } else {
+                                 if (had_gu) {
+                                     strata::kernels::hadamard_rows(m.mixed, m.Xr, T, N, had_block, had_sx, m.cs);
+@@ -6577,9 +6586,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                 } else if (i8_l) {
+                                     // (OWN-I8: the tokens' q8_1 rows are in fr_xq, above; MMQ's per-row copy is not made)
+                                 } else if (mmq::fp4_activations(mmq_gt))
+-                                    mmq::quantize(xsrc, m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs, m.Xscale);
++                                    mmq::quantize(xsrc, m.src_dev, m.Xq, mmq_gt, N, N, T * eff_k(), m.cs, m.Xscale);
+                                 else
+-                                    mmq::quantize_scatter(xsrc, m.slot_dev, m.src_dev, m.Xq, mmq_gt, N, N, T, (int) K, m.cs);
++                                    mmq::quantize_scatter(xsrc, m.slot_dev, m.src_dev, m.Xq, mmq_gt, N, N, T, (int) eff_k(), m.cs);
+                             }
+                             // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
+                             // reads the group's own quantized H)
+@@ -6637,7 +6646,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                             if (ws::mode() != 0 && m.xoff_dev != nullptr && m.ws_chunks != nullptr && n > 0 && !ws_dbg &&
+                                 lay.native && m.cache != nullptr && m.host_res != nullptr && !wmma_l &&
+                                 !mmq_plan().direct[(size_t) l] && lay.fmt[(size_t) l].up_off == mmq_gub / 2 &&
+-                                order_peer.empty() && rows_cpu == 0 && rows_local == T * K && !m.fused_bufs && m.group_cap == 0 &&
++                                order_peer.empty() && rows_cpu == 0 && rows_local == T * eff_k() && !m.fused_bufs && m.group_cap == 0 &&
+                                 (!stream_all || seq_start[(size_t) l] == seq_start[(size_t) l + 1]) && !had_gu && !had_d &&
+                                 !lay.fmt[(size_t) l].tail_off && !mmq::fp4_activations(mmq_gt) &&
+                                 !mmq::fp4_activations(mmq_dt) && mmq::swiglu_quant_ok(mmq_dt) &&
+@@ -6669,7 +6678,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                         copy_i32((int32_t*) m.xoff_dev, m.grp_dev + xo, (int64_t) (2 * n), m.cs);
+                                         ch = (ws::Chunk*) (m.grp_host + (xo + 2 * m.g->n_expert + 3) / 4 * 4);
+                                     } else {
+-                                        m.ws_chunks_host.resize(ws::max_chunks(T * K, m.g->n_expert));
++                                        m.ws_chunks_host.resize(ws::max_chunks(T * eff_k(), m.g->n_expert));
+                                         ch = m.ws_chunks_host.data();
+                                     }
+                                     wl.nchunks = (int64_t) ws::chunks(order.data(), n, m.cnt.data(), m.bounds_host.data(), ch);
+@@ -6682,16 +6691,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                     }
+                                     wl.gu_type = mmq_gt; wl.d_type = mmq_dt; wl.w = ip_base; wl.xoff = m.xoff_dev;
+                                     wl.down_off = (int64_t) lay.fmt[(size_t) l].down_off; wl.chunks = m.ws_chunks;
+-                                    wl.rows = T * K; wl.n = (int) n; wl.xq = m.Xq; wl.gu = m.GU; wl.hq = m.Hq; wl.dm = m.Dm;
++                                    wl.rows = T * eff_k(); wl.n = (int) n; wl.xq = m.Xq; wl.gu = m.GU; wl.hq = m.Hq; wl.dm = m.Dm;
+                                 }
+                             }
+                         } else if (i8_l) {
+                             // (the int8 kernels read the tokens' q8_1 rows through src_dev: no per-row copy at all)
+                         } else {
+-                            gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
++                            gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * eff_k(), N, m.cs);
+                             // APR: Hadamard-folded gate/up take H (s * x); Xs is this layer's private gathered copy
+                             // (rotated in fp16 storage, fp32 arithmetic: see the down projection's note below)
+-                            if (had_gu) strata::kernels::hadamard_rows_f16(m.Xs, T * K, N, had_block, had_sx, m.cs);
++                            if (had_gu) strata::kernels::hadamard_rows_f16(m.Xs, T * eff_k(), N, had_block, had_sx, m.cs);
+                         }
+                         // multi-GPU: the peer's share, enqueued before the primary's own experts so both cards work at once
+                         const bool peer_i8 = i8_l && !wmma_l && m.pp && m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr;
+@@ -6709,8 +6718,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                             if (!P.p2p && P.f16) cudaMemcpyAsync(P.host_x16, m.mixed_h, (size_t) T * N * 2, cudaMemcpyDeviceToHost, xs);
+                             else if (!P.p2p) cudaMemcpyAsync(P.host_x, m.mixed, (size_t) T * N * 4, cudaMemcpyDeviceToHost, xs);
+                             if (P.sums) {   // the routing weights, and each peer row's routed pair (t * K + k)
+-                                cudaMemcpyAsync(P.host_w, m.w, (size_t) T * K * 4, cudaMemcpyDeviceToHost, xs);
+-                                for (int64_t i = 0; i < T * K; ++i)
++                                cudaMemcpyAsync(P.host_w, m.w, (size_t) T * eff_k() * 4, cudaMemcpyDeviceToHost, xs);
++                                for (int64_t i = 0; i < T * eff_k(); ++i)
+                                     if (const int32_t r = slot_h[(size_t) i]; r >= peer_at) P.host_pair[r - peer_at] = (int32_t) i;
+                             }
+                             cudaEventRecord(P.ev_in, xs);
+@@ -6751,7 +6760,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                             }
+                             const size_t n = order_peer.size();
+                             if (P.sums) {
+-                                copy_f32_wide(P.wk, P.host_w, T * K, ps);
++                                copy_f32_wide(P.wk, P.host_w, T * eff_k(), ps);
+                                 copy_i32(P.pair, P.host_pair, rows_peer, ps);
+                                 cudaMemsetAsync(P.sum, 0, (size_t) T * N * 4, ps);
+                             }
+@@ -6797,7 +6806,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                         const int32_t r0 = P.bounds_host[P.groups[g2].first], r1 = P.bounds_host[P.groups[g2].second];
+                                         P.touched.clear();
+                                         for (int32_t r = r0; r < r1; ++r) {
+-                                            const int32_t t = P.host_pair[r] / (int32_t) K;
++                                            const int32_t t = P.host_pair[r] / (int32_t) eff_k();
+                                             if (P.tcur[(size_t) t]++ == 0) P.touched.push_back(t);
+                                         }
+                                         const size_t nt = P.touched.size();
+@@ -6811,7 +6820,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                         }
+                                         int32_t* list = a + 2 * nt + 1;
+                                         for (int32_t r = r0; r < r1; ++r)
+-                                            list[P.tcur[(size_t) (P.host_pair[r] / (int32_t) K)]++] = r;
++                                            list[P.tcur[(size_t) (P.host_pair[r] / (int32_t) eff_k())]++] = r;
+                                         for (int32_t t : P.touched) P.tcur[(size_t) t] = 0;
+                                         P.adds_at[g2] = at;
+                                         P.ntok[g2] = (int32_t) nt;
+@@ -6977,7 +6986,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                     if (P.sums) {   // into the per-token sums on this stream: Dm_b[b] is free after it
+                                         for (size_t j = j0; j < j1; ++j)
+                                             peer_scatter_add(P.sum, P.Dm_b[b] + (size_t) (P.bounds_host[j] - r0) * N, P.wk,
+-                                                             P.pair + P.bounds_host[j], P.bounds_host[j + 1] - P.bounds_host[j], ps);
++                                                             P.pair + P.bounds_host[j], P.bounds_host[j + 1] - P.bounds_host[j], ps, (int) eff_k());
+                                         continue;
+                                     }
+                                     cudaEventRecord(P.ev_grp[g2 % PeerPrefill::kGrpEv], ps);
+@@ -7302,8 +7311,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                 // Expose FP16 layer inputs (m.mixed_h) to native_h11p_kernel (STRATA_PF_F16=2) on staged partial-cache discrete gfx11
+                                 fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
+                                 // the layer's tables (group_bounds, before the walk) and rows: the batch's experts are local indices of them
+-                                if (fz_fp4) fp4_tc::experts(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+-                                else fused::experts_native(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
++                                if (fz_fp4) fp4_tc::experts(fz_b, fz_geom, (int) order.size(), T * eff_k(), m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
++                                else fused::experts_native(fz_b, fz_geom, (int) order.size(), T * eff_k(), m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                 fused::p1a_input(nullptr, 0);
+                                 if (gg_nslots > 0) {   // the batch's staged blobs are read: one event releases their slots
+                                     const int rel = gg_slots[gg_nslots - 1];
+@@ -7419,7 +7428,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                         mmq::Product gu;
+                                         gu.w = m.grp_gu + eo * mmq_gub; gu.type = mmq_gt; gu.w_rows = kFF2; gu.w_cols = N; gu.expert_bytes = mmq_gub;
+                                         gu.n = nx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + rg.a; gu.ids = m.ids_identity;
+-                                        gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU - ra * kFF2; gu.ld_dst = kFF2;
++                                        gu.total_rows = T * eff_k(); gu.max_rows = maxr; gu.dst = m.GU - ra * kFF2; gu.ld_dst = kFF2;
+                                         gu.y_scale = mmq::fp4_activations(mmq_gt) ? m.Xscale : nullptr;
+                                         m.mmq_ctx->run(gu, m.cs);
+                                         if (lay.native && lay.fmt[(size_t) l].tail_off)
+@@ -7471,7 +7480,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                 mmq::Product gu;
+                                 gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = kFF2; gu.w_cols = N; gu.expert_bytes = mmq_gub;
+                                 gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_identity;
+-                                gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = kFF2;
++                                gu.total_rows = T * eff_k(); gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = kFF2;
+                                 gu.y_scale = mmq::fp4_activations(mmq_gt) ? m.Xscale : nullptr;
+                                 if (direct) gu.tab = &tgu;
+                                 m.mmq_ctx->run(gu, m.cs);
+@@ -7577,7 +7586,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                 err = "prefill: the weight-stationary gate/up declined a layer it was picked for";
+                                 return false;
+                             }
+-                            mmq::swiglu_quant(m.GU, m.Hq, T * K, !lay.native, m.cs);
++                            mmq::swiglu_quant(m.GU, m.Hq, T * eff_k(), !lay.native, m.cs);
+                             pt.mark(kPfGemmD, cs);
+                             ws::down(wl, m.cs);
+                             if (stream_all && group_gather) give_back(consumed);
+@@ -7724,9 +7733,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                         };
+                         const size_t xn16_bytes = (size_t) T * (size_t) ldx * sizeof(uint16_t);
+                         const bool xn16_safe =
+-                            !ranges_overlap(m.xn16, xn16_bytes, m.Dm, (size_t) T * K * N * sizeof(float)) &&
+-                            !ranges_overlap(m.xn16, xn16_bytes, m.slot_dev, (size_t) T * K * sizeof(int32_t)) &&
+-                            !ranges_overlap(m.xn16, xn16_bytes, m.w, (size_t) T * K * sizeof(float)) &&
++                            !ranges_overlap(m.xn16, xn16_bytes, m.Dm, (size_t) T * eff_k() * N * sizeof(float)) &&
++                            !ranges_overlap(m.xn16, xn16_bytes, m.slot_dev, (size_t) T * eff_k() * sizeof(int32_t)) &&
++                            !ranges_overlap(m.xn16, xn16_bytes, m.w, (size_t) T * eff_k() * sizeof(float)) &&
+                             !ranges_overlap(m.xn16, xn16_bytes, m.shared, (size_t) T * N * sizeof(float)) &&
+                             !ranges_overlap(m.xn16, xn16_bytes, m.sg, (size_t) T * sizeof(float));
+                         combine_deferred = !peer_now && !dbg_nan && !row_sd_on && !dm16_used &&
+@@ -7734,15 +7743,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                     }
+ #endif
+                     if (!combine_deferred) {
++                        const int ck = (int) eff_k();
+                         if (peer_now && m.pp->sums && m.pp->f16)
+-                            moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs);
++                            moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs, ck);
+                         else if (peer_now && m.pp->sums)
+-                            moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs);
++                            moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs, ck);
+                         else if (dm16_used && rows_cpu == 0)
+-                            moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
++                            moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, ck);
+                         else
+                             moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs,
+-                                        row_sd_on ? m.row_sd : nullptr);
++                                        row_sd_on ? m.row_sd : nullptr, ck);
+                     }
+                     // debug: STRATA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
+                     if (dbg_nan) {
+@@ -7756,9 +7766,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                         };
+                         // (fused: GU and H hold the grouping tables and int8 rows, not floats)
+                         // (the CPU's rows, the last rows_cpu of GU and H, are never written by the GPU: not checked)
+-                        const int64_t gpu_rows = T * K - rows_cpu;
+-                        const int64_t bgu = fused_l || fz_staged_l || m.group_cap > 0 ? 0 : bad(m.GU, gpu_rows * kFF2), bdm = bad(m.Dm, T * K * N),
+-                                      bbo = bad(m.bo, T * N), bsh = bad(m.shared, T * N), bsg = bad(m.sg, T), bw = bad(m.w, T * K);
++                        const int64_t gpu_rows = T * eff_k() - rows_cpu;
++                        const int64_t bgu = fused_l || fz_staged_l || m.group_cap > 0 ? 0 : bad(m.GU, gpu_rows * kFF2), bdm = bad(m.Dm, T * eff_k() * N),
++                                      bbo = bad(m.bo, T * N), bsh = bad(m.shared, T * N), bsg = bad(m.sg, T), bw = bad(m.w, T * eff_k());
+                         const int64_t bh = m.H && !fused_l && !fz_staged_l && m.group_cap == 0 ? bad(m.H, gpu_rows * kFF) : -1;   // (group scratch: the last range's rows)
+                         static int64_t reported = -1;
+                         if ((bgu || bdm || bbo || bsh || bsg || bw || bh > 0) && reported != stats_.chunks) {
+@@ -7846,21 +7856,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                     bool wrote = false;
+ #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                     if (half == 1 && moe_combine_deferred) {
++                        const int ck = (int) eff_k();
+                         if (win) {
+                             wrote = gr_combine_f32_write_norm_rs_inject(
+                                 m.R, m.Dm, m.slot_dev, m.w, m.shared, m.sg,
+                                 inj_cur, HC, (const float*) wnn->data, (const uint16_t*) win->data, EPS,
+-                                m.grs, m.xn16, inj_alt, T, m.cs, m.xn16_lo, ldx, xf16);
++                                m.grs, m.xn16, inj_alt, T, m.cs, m.xn16_lo, ldx, xf16, ck);
+                             if (wrote) { std::swap(inj_cur, inj_alt); inj_ready = true; }
+                         }
+                         if (!wrote) {
+                             wrote = gr_combine_f32_write_norm_rs(
+                                 m.R, m.Dm, m.slot_dev, m.w, m.shared, m.sg,
+                                 inj_cur, HC, (const float*) wnn->data, EPS,
+-                                m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
++                                m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16, ck);
+                         }
+                         if (!wrote) {
+-                            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, nullptr);
++                            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, nullptr, ck);
+                         }
+                     } else if (win) {
+                         wrote = gr_write_norm_rs_inject(m.R, m.bo, inj_cur, HC, (const float*) wnn->data,
+@@ -8403,12 +8414,12 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
+         S = std::min(S, cap);
+     }
+     // the MoE scratch caps a group's rows (STRATA_PF_GROUP_SCRATCH: GU/H/Hq hold group_cap rows, not T*K)
+-    const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
++    const int64_t G = m.group_cap > 0 ? std::min(m.T * eff_k(), m.group_cap) : m.T * eff_k();
+     bool fz = false;   // a layer's groups run on the fused kernels: the super-chunk's int8 rows (LmBufs::xa)
+     for (int64_t l = 0; l < g.n_layers && !fz; ++l) fz = lm_fused_layer(l, m.group_cap > 0);
+     const auto dev_bytes = [&](int64_t s, bool r_dev) {
+-        const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0);
+-        return (uint64_t) s * per + (uint64_t) lm_table_ints(s * K, G) * 4 + 4096 +
++        const uint64_t per = (uint64_t) (2 * N + HC + 2 * eff_k()) * 4 + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0);
++        return (uint64_t) s * per + (uint64_t) lm_table_ints(s * eff_k(), G) * 4 + 4096 +
+                (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256) + (fz ? (uint64_t) fused::act_bytes(s, N) + 256 : 0);
+     };
+     size_t free_b = 0, total_b = 0;
+@@ -8446,7 +8457,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
+     }
+     Impl::LmBufs& lb = m.lm;
+     // pinned host: the routing's copy, the tables, and (host mode) the residual rows
+-    const size_t idsw = (size_t) (2 * s_use * K), tab = (size_t) lm_table_ints(s_use * K, G);
++    const size_t idsw = (size_t) (2 * s_use * eff_k()), tab = (size_t) lm_table_ints(s_use * eff_k(), G);
+     auto host_grow = [](int32_t*& p, size_t& have, size_t want_n) -> bool {
+         if (have >= want_n) return true;
+         if (p) cudaFreeHost(p);
+@@ -8478,8 +8489,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
+     lb.acc = (float*) carve_b((size_t) s_use * N * 4);
+     lb.mixed_h = (uint16_t*) carve_b((size_t) s_use * N * 2);
+     lb.inj = (float*) carve_b((size_t) s_use * HC * 4);
+-    lb.ids = (int32_t*) carve_b((size_t) s_use * K * 4);
+-    lb.w = (float*) carve_b((size_t) s_use * K * 4);
++    lb.ids = (int32_t*) carve_b((size_t) s_use * eff_k() * 4);
++    lb.w = (float*) carve_b((size_t) s_use * eff_k() * 4);
+     lb.R = r_dev ? (float*) carve_b((size_t) s_use * D * 4) : nullptr;
+     lb.tab = (int32_t*) carve_b(tab * 4);
+     lb.tab_n = tab;
+@@ -8768,12 +8779,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+     int64_t lm_streamed = 0, lm_resident = 0, lm_groups = 0, lm_supers = 0, lm_groups_f16 = 0, lm_groups_fz = 0;
+     uint64_t lm_bytes = 0;
+     // the MoE buffers' rows (Xq, GU, H, Hq, Dm): a group's most (STRATA_PF_GROUP_SCRATCH: the scratch's cap)
+-    const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
++    const int64_t G = m.group_cap > 0 ? std::min(m.T * eff_k(), m.group_cap) : m.T * eff_k();
+ 
+     // ---- one layer's experts over the super-chunk's Sn tokens
+     auto lm_experts = [&](int64_t l, int64_t Sn) -> bool {
+         const auto th0 = Clock::now();
+-        const int64_t rows = Sn * K;
++        const int64_t rows = Sn * eff_k();
+         int32_t* idsw = lb.idsw_host;
+         cudaMemcpyAsync(idsw, lb.ids, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
+         cudaMemcpyAsync(idsw + rows, lb.w, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
+@@ -8859,7 +8870,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+             for (int64_t i = 0; i < rows; ++i) {
+                 const int32_t e = ids_h[(size_t) i];
+                 const int32_t p = fill[(size_t) e]++;
+-                row_tok[p] = (int32_t) (i / K);
++                row_tok[p] = (int32_t) (i / eff_k());
+                 row_w[(size_t) p] = w_h[(size_t) i];
+             }
+         }
+@@ -9661,7 +9672,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+                         if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
+                         pt.mark(kPfRouter, cs);
+                         if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
+-                        route(m.logits, lb.ids + t0 * K, lb.w + t0 * K, T, m.g->n_expert, cs);
++                        const int rk = (int) eff_k();
++                        const int rnk = (rk == 16) ? strata::kernels::native_router_norm_k_override() : 0;
++                        route(m.logits, lb.ids + t0 * eff_k(), lb.w + t0 * eff_k(), T, m.g->n_expert, cs, rk, rnk);
+                         if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
+                         if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
+                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, cs);
+@@ -9792,7 +9805,7 @@ bool Prefill::reserve_uploads(int64_t T) {
+         const core::OnDevice on_device(m.device);   // (the ring is the device's that is current at its first use)
+         // a text chunk's largest pageable uploads through the ring: the routing tables (and their ids down, T x K
+         // each); the PLE rows when they could not be pinned (T x N).  A picture's rows are not covered.
+-        size_t bytes = (size_t) (T * K) * sizeof(int32_t);
++        size_t bytes = (size_t) (T * eff_k()) * sizeof(int32_t);
+         if (!m.ple_pageable[0].empty() || !m.ple_pageable[1].empty())
+             bytes = std::max(bytes, (size_t) (T * N) * sizeof(float));
+         ok = m.up_ring.reserve(bytes);
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index e75a14e..d540452 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -795,6 +795,8 @@ struct Options {
+     bool native_flash_attn_short = false; // diagnostic pinned attention, context <=256
+     bool native_qsa_indexer = false;  // pinned F16 key cache and F32 pooling
+     bool native_qsa = false;          // pinned F32 QSA norms and gate
++    int moe_topk = 0;                 ///< --moe-topk N (opt-in, 0 = model default; 16 on 256/8 Qwen4)
++    int moe_norm_k = 0;               ///< --moe-norm-k M (Watch Your Norms Eq. 4 rank sum, 0 = model default when topk > default)
+     /// THE CONTEXT EXTENSION (rope scaling, rope_scaling.hpp).  These knobs resolve to ONE process config,
+     /// set once before `session_init` builds the rope table and the graphs capture the kernels.  There is
+     /// deliberately no per-request form: K sits in the cache POST-RoPE, so one cache must never mix two
+@@ -1271,6 +1273,8 @@ void usage() {
+                  "  --native-rope         experimental pinned text-only CUDA rotary arithmetic\n"
+                  "  --native-ple-postops  experimental pinned PLE postprojection arithmetic\n"
+                  "  --native-router       experimental pinned CUDA 512-expert top-10 routing\n"
++                 "  --moe-topk N          opt-in inference-time active experts per token (0 = model default; 16 on Qwen4 256-expert)\n"
++                 "  --moe-norm-k M        opt-in Watch Your Norms (EMNLP 2026 Eq. 4) denominator rank count (default 8 when --moe-topk 16)\n"
+                  "  --cpu-oracle-q8-0     experimental pinned CPU expert quantization and dot reduction\n"
+                  "  --native SHARD1      every full-context native path at once (plan v0.3 P1): stream-token,\n"
+                  "                       GR MMVF, BF16, head, dense + PLE key, MoE combine, GDN, router, QSA,\n"
+@@ -4075,6 +4079,8 @@ int main(int argc, char** argv) {
+         else if (a == "--native-rope") o.native_rope = true;
+         else if (a == "--native-ple-postops") o.native_ple_postops = true;
+         else if (a == "--native-router") o.native_router = true;
++        else if (a == "--moe-topk") o.moe_topk = std::atoi(next("--moe-topk"));
++        else if (a == "--moe-norm-k") o.moe_norm_k = std::atoi(next("--moe-norm-k"));
+         else if (a == "--cpu-oracle-q8-0") o.cpu_oracle_q8_0 = true;
+         else if (a == "--native") o.native_preset = next("--native");
+         else if (a == "--native-head-gguf") o.native_head_gguf = next("--native-head-gguf");
+@@ -5872,6 +5878,37 @@ int main(int argc, char** argv) {
+                 return 1;
+             }
+         }
++        // Opt-in inference-time MoE Top-K override (--moe-topk / STRATA_MOE_TOPK) + Watch Your Norms Eq. 4 (--moe-norm-k / STRATA_MOE_NORM_K)
++        {
++            int req_topk = o.moe_topk;
++            if (req_topk <= 0) {
++                if (const char* v = std::getenv("STRATA_MOE_TOPK"); v != nullptr && v[0] != '\0') req_topk = std::atoi(v);
++            }
++            int req_norm_k = o.moe_norm_k;
++            if (req_norm_k <= 0) {
++                if (const char* v = std::getenv("STRATA_MOE_NORM_K"); v != nullptr && v[0] != '\0') req_norm_k = std::atoi(v);
++            }
++            if (req_topk > 0 && req_topk != K) {
++                if (!(g.n_expert == 256 && g.n_expert_used == 8 && req_topk == 16)) {
++                    std::fprintf(stderr, "strata generate: --moe-topk %d is only supported for 256-expert top-8 models (k=16); model is %lld-expert top-%lld\n",
++                                 req_topk, (long long) g.n_expert, (long long) g.n_expert_used);
++                    return 2;
++                }
++                const int eff_norm_k = req_norm_k > 0 ? req_norm_k : (int) g.n_expert_used;
++                if (eff_norm_k != 8 && eff_norm_k != 16) {
++                    std::fprintf(stderr, "strata generate: --moe-norm-k %d with --moe-topk 16 must be 8 (Watch Your Norms Eq. 4) or 16 (standard renorm)\n",
++                                 eff_norm_k);
++                    return 2;
++                }
++                K = req_topk;
++                strata::kernels::native_router_set_topk_override((int) K, eff_norm_k);
++                std::fprintf(stderr, "strata generate: moe top-k override active: k=%lld (trained %lld, %s norm_k=%d)\n",
++                             (long long) K, (long long) g.n_expert_used,
++                             eff_norm_k < K ? "Watch Your Norms Eq. 4" : "standard renorm", eff_norm_k);
++            } else {
++                strata::kernels::native_router_set_topk_override(0, 0);
++            }
++        }
+         using RST = strata::kernels::RopeScalingType;
+         if (!o.rope_scaling.empty()) {
+             // the early validation pinned the spelling; `none` here is the CLI opting OUT of the model file's keys
+@@ -16391,7 +16428,7 @@ int main(int argc, char** argv) {
+             ram_adapt2.seed.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+             sp.on_routes = [&](int64_t l, const int32_t* ids, int64_t n) {
+                 if (l < 0 || l >= g.n_layers || n <= 0) return;
+-                const float per = ram_adapt2.prompt_w * 20.0f * (float) g.n_expert_used / (float) n;   // = w x 20 / tokens
++                const float per = ram_adapt2.prompt_w * 20.0f * (float) K / (float) n;   // = w x 20 / tokens
+                 float* sd = ram_adapt2.seed.data() + l * g.n_expert;
+                 for (int64_t i = 0; i < n; ++i)
+                     if (ids[i] >= 0 && ids[i] < g.n_expert) sd[ids[i]] += per;
+-- 
+2.52.0
+
