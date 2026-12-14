@@ -1,0 +1,729 @@
+diff --git a/engine/cmake/backends/cpu.cmake b/engine/cmake/backends/cpu.cmake
+index a0a7d59..4a440ec 100644
+--- a/engine/cmake/backends/cpu.cmake
++++ b/engine/cmake/backends/cpu.cmake
+@@ -248,10 +248,10 @@ endif()
+ 
+ if(STRATA_CPU_X86)
+   add_library(strata_kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp
+-              src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/hadamard.cpp)
++              src/kernels/cpu/cpu_warm.cpp src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/hadamard.cpp)
+ else()
+   add_library(strata_kernels_cpu STATIC src/kernels/cpu/portable.cpp src/kernels/cpu/pool.cpp
+-              src/kernels/cpu/expert_layout.cpp src/kernels/cpu/hadamard.cpp)
++              src/kernels/cpu/cpu_warm.cpp src/kernels/cpu/expert_layout.cpp src/kernels/cpu/hadamard.cpp)
+ endif()
+ target_include_directories(strata_kernels_cpu PUBLIC include)
+ # expert_layout.cpp (above) names the AVX1 rung of the Q2_0 rows and the activation quantizer; with STRATA_NATIVE_EXPERTS=ON
+@@ -274,13 +274,13 @@ if(MSVC)
+   else()
+     set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+   endif()
+-  set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
++  set_source_files_properties(src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/cpu_warm.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+   if(STRATA_CPU_OPT_ZNVER3)
+     if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+-      set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/hadamard.cpp APPEND
++      set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/cpu_warm.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/hadamard.cpp APPEND
+                    PROPERTY COMPILE_OPTIONS "/clang:-march=znver3;/clang:-mtune=znver3;/clang:-mbmi2;/clang:-mfma;/clang:-mf16c")
+     else()
+-      set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/hadamard.cpp APPEND
++      set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/cpu_warm.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/hadamard.cpp APPEND
+                    PROPERTY COMPILE_OPTIONS "/favor:AMD64")
+     endif()
+   endif()
+@@ -288,9 +288,9 @@ else()
+   # GCC/Clang spell it differently, and `-mavx512vnni` alone is not enough: VBMI is a separate feature bit.
+   set_source_files_properties(src/kernels/cpu/expert.cpp
+                               PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
+-  set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
++  set_source_files_properties(src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/cpu_warm.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+   if(STRATA_CPU_OPT_ZNVER3)
+-    set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/hadamard.cpp APPEND
++    set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/cpu_warm.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/hadamard.cpp APPEND
+                  PROPERTY COMPILE_OPTIONS "-march=znver3;-mtune=znver3;-mbmi2")
+   endif()
+ endif()
+diff --git a/engine/include/strata/kernels/cpu/cpu_warm.hpp b/engine/include/strata/kernels/cpu/cpu_warm.hpp
+new file mode 100644
+index 0000000..9f61019
+--- /dev/null
++++ b/engine/include/strata/kernels/cpu/cpu_warm.hpp
+@@ -0,0 +1,72 @@
++#pragma once
++
++#include "strata/kernels/cpu/pool.hpp"
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace strata::kernels::cpu {
++
++// Basalt-style L3 cache pre-warming (STRATA_CPU_WARM=1..4, default 0 = off).
++// After layer l's CPU expert batch completes, parked pool workers score layer l+1's 4-bit compressed router
++// on layer l's FFN input, rank predicted CPU-only experts (res[e] < 0) by summed softmax weight, and read
++// the top `top_n` blobs (gate/up first, then down) into L3 cache while the GPU runs layer l+1's attention.
++// Compatible with all pool modes including STRATA_POOL_DEP=1 and STRATA_POOL_CCD_LOCAL=1.
++struct CpuWarm {
++    static constexpr int kMaxTop = 4;
++    static constexpr int kMaxExperts = 512;
++
++    using BlobFn = const uint8_t* (*)(void* ctx, int layer, int expert);
++
++    ExpertPool* pool = nullptr;
++    BlobFn blob_fn = nullptr;
++    void* blob_ctx = nullptr;
++
++    std::vector<uint8_t> rq;  ///< [n_layers][n_expert][n_embd / 2]: low nibble = val[i]+8, high nibble = val[i+16]+8
++    std::vector<float> rs;    ///< [n_layers][n_expert][n_embd / 32]
++    int n_layers = 0;
++    int n_expert = 0;
++    int n_embd = 0;
++    int top_n = 1;
++
++    // In-flight job state (written by host before pool->idle_start, read-only by workers)
++    int layer = 0;
++    int n_tok = 0;
++    int k = 0;
++    size_t down_off = 0;
++    size_t bytes = 0;
++    std::vector<int8_t> xq;     ///< [n_tok][n_embd]
++    std::vector<float> xs;      ///< [n_tok][n_embd / 32]
++    std::vector<int32_t> res;   ///< [n_expert]
++    std::vector<float> logits;  ///< [n_tok][n_expert]
++
++    // Worker coordination
++    alignas(64) std::atomic<int> arrive{0};
++    alignas(64) std::atomic<int> ready{0};
++    int n_picks = 0;
++    const uint8_t* blobs[kMaxTop] = {};
++    std::atomic<uint64_t> sink{0};
++
++    ~CpuWarm() { stop(); }
++
++    bool enabled() const { return pool != nullptr && !rq.empty() && blob_fn != nullptr; }
++
++    void stop() {
++        if (pool != nullptr) pool->idle_stop();
++    }
++
++    /// Compress all layers' BF16 routers [n_expert x n_embd] to 4-bit (~10 MiB for 40x256x2048).
++    bool init_bf16(int n_layers_, int n_expert_, int n_embd_, const uint16_t* const* layers,
++                   ExpertPool* pool_, BlobFn fn, void* ctx, int top_n_ = 1);
++    /// Compress all layers' FP32 routers [n_expert x n_embd] to 4-bit.
++    bool init_f32(int n_layers_, int n_expert_, int n_embd_, const float* const* layers,
++                  ExpertPool* pool_, BlobFn fn, void* ctx, int top_n_ = 1);
++
++    /// Launch background L3 warm-up for `next_layer` on `pool`'s parked workers.
++    void trigger(int next_layer, const float* x_f, int n_tok_, int k_,
++                 const int32_t* res_row, size_t down_off_, size_t bytes_);
++};
++
++}  // namespace strata::kernels::cpu
+diff --git a/engine/include/strata/kernels/cpu/pool.hpp b/engine/include/strata/kernels/cpu/pool.hpp
+index 9d3114a..09f0140 100644
+--- a/engine/include/strata/kernels/cpu/pool.hpp
++++ b/engine/include/strata/kernels/cpu/pool.hpp
+@@ -269,6 +269,12 @@ public:
+     /// (nt x n_embd, copied), all of them pick the same `top` experts not in VRAM (`res_row[e] >= 0`) by their votes
+     /// over the tokens' top k, and each reads its static slices of those blobs.  The next batch of any kind stops it.
+     void prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row);
++    /// Opt-in idle work (Basalt CpuWarm, STRATA_CPU_WARM): runs on parked workers between layer batches without
++    /// requiring static_slices_ (compatible with STRATA_POOL_DEP=1 and STRATA_POOL_CCD_LOCAL=1).
++    /// `fn(ctx, job_id, n_workers, stop)` must check `stop` frequently and exit promptly when true.
++    using IdleFn = void (*)(void* ctx, int job, int workers, const std::atomic<bool>& stop);
++    void idle_start(IdleFn fn, void* ctx, int jobs = 0);
++    void idle_stop();
+     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
+     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
+     int64_t multi_bytes = 0;
+@@ -388,10 +394,15 @@ private:
+     std::chrono::microseconds spin_before_sleep_{kSpinBeforeSleep};
+     std::vector<std::thread> threads_;
+     std::vector<ExpertScratch> scratch_;   // one per worker: no allocation, no false sharing of the hot data
+-    // run_split state: mode 0 = whole experts, 1 = gate/up row parts, 2 = down row parts, 8 = generic parallel range
++    // run_split state: mode 0 = whole experts, 1 = gate/up row parts, 2 = down row parts, 8 = generic parallel range,
++    // 9 = static-slice L3 prefetch, 10 = idle work (CpuWarm)
+     int mode_ = 0;
+     void (*range_fn_)(void*, int) = nullptr;
+     void* range_ctx_ = nullptr;
++    IdleFn idle_fn_ = nullptr;
++    void* idle_ctx_ = nullptr;
++    bool idle_live_ = false;
++    alignas(64) std::atomic<bool> idle_halt_{false};
+     int parts_a_ = 1, parts_b_ = 1;
+     struct SplitBuf {
+         alignas(64) float ff[FF];
+diff --git a/engine/src/kernels/cpu/cpu_warm.cpp b/engine/src/kernels/cpu/cpu_warm.cpp
+new file mode 100644
+index 0000000..045e202
+--- /dev/null
++++ b/engine/src/kernels/cpu/cpu_warm.cpp
+@@ -0,0 +1,365 @@
++#include "strata/kernels/cpu/cpu_warm.hpp"
++#include "strata/kernels/cpu/expert_layout.hpp"
++#include "strata/platform/cpu_relax.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++
++#if defined(__AVX2__)
++#include <immintrin.h>
++#endif
++
++namespace strata::kernels::cpu {
++
++namespace {
++
++inline void quantize_router_block(const float v[32], uint8_t out[16], float& scale) {
++    float amax = 0.0f;
++    for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(v[i]));
++    const float d = amax / 7.0f;
++    scale = d;
++    const float id = d > 0.0f ? 1.0f / d : 0.0f;
++    for (int i = 0; i < 16; ++i) {
++        const long c0 = d > 0.0f ? std::lrintf(v[i] * id) : 0L;
++        const long c1 = d > 0.0f ? std::lrintf(v[i + 16] * id) : 0L;
++        const int q0 = (int) std::clamp<long>(c0, -7L, 7L) + 8;
++        const int q1 = (int) std::clamp<long>(c1, -7L, 7L) + 8;
++        out[i] = (uint8_t) (q0 | (q1 << 4));
++    }
++}
++
++void quantize_x_scalar(const float* x_f, int n_tok, int n_embd, int8_t* xq, float* xs) {
++    const int NB = n_embd / 32;
++    for (int t = 0; t < n_tok; ++t) {
++        for (int b = 0; b < NB; ++b) {
++            const float* src = x_f + ((size_t) t * NB + b) * 32;
++            float amax = 0.0f;
++            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(src[i]));
++            const float d = amax / 127.0f;
++            const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
++            xs[(size_t) t * NB + b] = d;
++            int8_t* dst = xq + ((size_t) t * NB + b) * 32;
++            for (int i = 0; i < 32; ++i) {
++                const long q = amax > 0.0f ? std::lrintf(src[i] * id) : 0L;
++                dst[i] = (int8_t) std::clamp<long>(q, -127L, 127L);
++            }
++        }
++    }
++}
++
++#if defined(__AVX2__)
++void quantize_x_avx2(const float* x_f, int n_tok, int n_embd, int8_t* xq, float* xs) {
++    const int NB = n_embd / 32;
++    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
++    for (int t = 0; t < n_tok; ++t) {
++        for (int b = 0; b < NB; ++b) {
++            const float* src = x_f + ((size_t) t * NB + b) * 32;
++            const __m256 v0 = _mm256_loadu_ps(src + 0);
++            const __m256 v1 = _mm256_loadu_ps(src + 8);
++            const __m256 v2 = _mm256_loadu_ps(src + 16);
++            const __m256 v3 = _mm256_loadu_ps(src + 24);
++            __m256 m01 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, v0), _mm256_andnot_ps(sign_mask, v1));
++            __m256 m23 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, v2), _mm256_andnot_ps(sign_mask, v3));
++            __m256 m = _mm256_max_ps(m01, m23);
++            __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
++            m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
++            m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
++            const float amax = _mm_cvtss_f32(m128);
++            const float d = amax / 127.0f;
++            const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
++            xs[(size_t) t * NB + b] = d;
++            int8_t* dst = xq + ((size_t) t * NB + b) * 32;
++            if (amax == 0.0f) {
++                _mm256_storeu_si256((__m256i*) dst, _mm256_setzero_si256());
++                continue;
++            }
++            const __m256 vid = _mm256_set1_ps(id);
++            const __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(v0, vid));
++            const __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(v1, vid));
++            const __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(v2, vid));
++            const __m256i i3 = _mm256_cvtps_epi32(_mm256_mul_ps(v3, vid));
++            const __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
++            const __m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i2, i3), 0xD8);
++            const __m256i q = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
++            _mm256_storeu_si256((__m256i*) dst, q);
++        }
++    }
++}
++
++void warm_logits_avx2(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
++    const int NB = c.n_embd / 32;
++    const int pt = c.n_tok;
++    const uint8_t* R = c.rq.data() + (size_t) c.layer * (size_t) c.n_expert * (size_t) (c.n_embd / 2);
++    const float* S = c.rs.data() + (size_t) c.layer * (size_t) c.n_expert * (size_t) NB;
++    const int8_t* XQ = c.xq.data();
++    const float* XS = c.xs.data();
++    const __m128i lo4 = _mm_set1_epi8(0x0f);
++    const __m128i off = _mm_set1_epi8(8);
++    constexpr int kTile = 8;
++    for (int e = e0; e < e1; ++e) {
++        if (stop.load(std::memory_order_relaxed)) return;
++        const uint8_t* row = R + (size_t) e * (size_t) (c.n_embd / 2);
++        const float* srow = S + (size_t) e * (size_t) NB;
++        for (int t0 = 0; t0 < pt; t0 += kTile) {
++            const int nt = std::min(kTile, pt - t0);
++            __m256 acc[kTile];
++            for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
++            for (int b = 0; b < NB; ++b) {
++                const __m128i q = _mm_loadu_si128((const __m128i*) (row + (size_t) b * 16));
++                const __m128i ql = _mm_sub_epi8(_mm_and_si128(q, lo4), off);
++                const __m128i qh = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), lo4), off);
++                const __m256i wl = _mm256_cvtepi8_epi16(ql);
++                const __m256i wh = _mm256_cvtepi8_epi16(qh);
++                const float sw = srow[b];
++                for (int t = 0; t < nt; ++t) {
++                    const size_t xblk = (size_t) (t0 + t) * (size_t) NB + (size_t) b;
++                    const __m256i x = _mm256_loadu_si256((const __m256i*) (XQ + xblk * 32));
++                    const __m256i p = _mm256_add_epi32(
++                        _mm256_madd_epi16(wl, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(x))),
++                        _mm256_madd_epi16(wh, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(x, 1))));
++                    acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(sw * XS[xblk]), acc[t]);
++                }
++            }
++            for (int t = 0; t < nt; ++t) {
++                __m128 v = _mm_add_ps(_mm256_castps256_ps128(acc[t]), _mm256_extractf128_ps(acc[t], 1));
++                v = _mm_add_ps(v, _mm_movehl_ps(v, v));
++                v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 1));
++                c.logits[(size_t) (t0 + t) * (size_t) c.n_expert + (size_t) e] = _mm_cvtss_f32(v);
++            }
++        }
++    }
++}
++#endif
++
++void warm_logits_scalar(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
++    const int NB = c.n_embd / 32;
++    const int pt = c.n_tok;
++    const uint8_t* R = c.rq.data() + (size_t) c.layer * (size_t) c.n_expert * (size_t) (c.n_embd / 2);
++    const float* S = c.rs.data() + (size_t) c.layer * (size_t) c.n_expert * (size_t) NB;
++    const int8_t* XQ = c.xq.data();
++    const float* XS = c.xs.data();
++    for (int e = e0; e < e1; ++e) {
++        if (stop.load(std::memory_order_relaxed)) return;
++        const uint8_t* row = R + (size_t) e * (size_t) (c.n_embd / 2);
++        const float* srow = S + (size_t) e * (size_t) NB;
++        for (int t = 0; t < pt; ++t) {
++            float acc = 0.0f;
++            for (int b = 0; b < NB; ++b) {
++                const uint8_t* rb = row + (size_t) b * 16;
++                const size_t xblk = (size_t) t * (size_t) NB + (size_t) b;
++                const int8_t* xb = XQ + xblk * 32;
++                int32_t dot = 0;
++                for (int i = 0; i < 16; ++i) {
++                    const int w0 = (int) (rb[i] & 0x0fu) - 8;
++                    const int w1 = (int) (rb[i] >> 4) - 8;
++                    dot += w0 * (int) xb[i] + w1 * (int) xb[i + 16];
++                }
++                acc += (float) dot * (srow[b] * XS[xblk]);
++            }
++            c.logits[(size_t) t * (size_t) c.n_expert + (size_t) e] = acc;
++        }
++    }
++}
++
++void warm_select(CpuWarm& c) {
++    const int NE = c.n_expert;
++    const int K = std::min(c.k, 16);
++    float score[CpuWarm::kMaxExperts] = {};
++    for (int t = 0; t < c.n_tok; ++t) {
++        const float* lg = c.logits.data() + (size_t) t * (size_t) NE;
++        int top[16];
++        float val[16];
++        int m = 0;
++        for (int e = 0; e < NE; ++e) {
++            const float v = lg[e];
++            if (m == K && v <= val[K - 1]) continue;
++            int j = m < K ? m++ : K - 1;
++            while (j > 0 && val[j - 1] < v) {
++                val[j] = val[j - 1];
++                top[j] = top[j - 1];
++                --j;
++            }
++            val[j] = v;
++            top[j] = e;
++        }
++        float w[16], sum = 0.0f;
++        for (int j = 0; j < m; ++j) sum += (w[j] = std::exp(val[j] - val[0]));
++        const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
++        for (int j = 0; j < m; ++j) {
++            const int e = top[j];
++            if (c.res[(size_t) e] >= 0) continue;   // GPU-resident expert
++            score[e] += w[j] * inv;
++        }
++    }
++    int np = 0;
++    const int want = std::clamp(c.top_n, 1, CpuWarm::kMaxTop);
++    for (int p = 0; p < want; ++p) {
++        int best = -1;
++        for (int e = 0; e < NE; ++e) {
++            if (score[e] > 0.0f && (best < 0 || score[e] > score[best])) best = e;
++        }
++        if (best < 0) break;
++        score[best] = 0.0f;
++        const uint8_t* b = c.blob_fn(c.blob_ctx, c.layer, best);
++        if (b != nullptr) c.blobs[np++] = b;
++    }
++    c.n_picks = np;
++}
++
++// 2*W jobs: jobs 0..W-1 score router slices, last finisher runs warm_select;
++// jobs W..2W-1 stream gate/up then down weights of the picked expert(s) into L3.
++void warm_job(void* ctx, int j, int W, const std::atomic<bool>& stop) {
++    CpuWarm& c = *(CpuWarm*) ctx;
++    if (j < W) {
++        const int e0 = c.n_expert * j / W;
++        const int e1 = c.n_expert * (j + 1) / W;
++#if defined(__AVX2__)
++        if (cpu_avx2_ok()) warm_logits_avx2(c, e0, e1, stop);
++        else warm_logits_scalar(c, e0, e1, stop);
++#else
++        warm_logits_scalar(c, e0, e1, stop);
++#endif
++        if (c.arrive.fetch_add(1, std::memory_order_acq_rel) + 1 == W) {
++            if (!stop.load(std::memory_order_relaxed)) warm_select(c);
++            c.ready.store(1, std::memory_order_release);
++        }
++        return;
++    }
++    const int w = j - W;
++    while (c.ready.load(std::memory_order_acquire) == 0) {
++        if (stop.load(std::memory_order_relaxed)) return;
++        strata_cpu_pause();
++    }
++    if (c.n_picks <= 0) return;
++    uint64_t x = 0;
++    for (int p = 0; p < c.n_picks; ++p) {
++        const uint8_t* blob = c.blobs[p];
++        if (blob == nullptr) continue;
++        // Gate/up first (computed first in the next layer), then down.
++        for (int part = 0; part < 2; ++part) {
++            const size_t r0 = part == 0 ? 0 : c.down_off;
++            const size_t r1 = part == 0 ? c.down_off : c.bytes;
++            if (r1 <= r0) continue;
++            const size_t per = ((r1 - r0 + (size_t) W - 1) / (size_t) W + 63u) & ~(size_t) 63u;
++            const size_t b0 = std::min(r1, r0 + per * (size_t) w);
++            const size_t b1 = std::min(r1, b0 + per);
++            for (size_t o = b0; o < b1; o += 4096) {
++                if (stop.load(std::memory_order_relaxed)) {
++                    part = 2;
++                    p = c.n_picks;
++                    break;
++                }
++                const uint8_t* ptr = blob + o;
++                const size_t n = std::min<size_t>(4096, b1 - o);
++                for (size_t q = 0; q + 8 <= n; q += 64) x += *(const volatile uint64_t*) (ptr + q);
++            }
++        }
++    }
++    if (x == 0x9e3779b97f4a7c15ull) c.sink.fetch_add(x, std::memory_order_relaxed);
++}
++
++}  // namespace
++
++bool CpuWarm::init_bf16(int n_layers_, int n_expert_, int n_embd_, const uint16_t* const* layers,
++                        ExpertPool* pool_, BlobFn fn, void* ctx, int top_n_) {
++    stop();
++    if (n_layers_ <= 0 || n_expert_ <= 0 || n_expert_ > kMaxExperts || n_embd_ <= 0 || (n_embd_ % 32) != 0 ||
++        layers == nullptr || pool_ == nullptr || fn == nullptr) {
++        return false;
++    }
++    const int NB = n_embd_ / 32;
++    rq.assign((size_t) n_layers_ * (size_t) n_expert_ * (size_t) (n_embd_ / 2), 0);
++    rs.assign((size_t) n_layers_ * (size_t) n_expert_ * (size_t) NB, 0.0f);
++    for (int l = 0; l < n_layers_; ++l) {
++        const uint16_t* src = layers[l];
++        if (src == nullptr) { rq.clear(); rs.clear(); return false; }
++        for (int e = 0; e < n_expert_; ++e) {
++            for (int b = 0; b < NB; ++b) {
++                float v[32];
++                const uint16_t* sb = src + ((size_t) e * (size_t) n_embd_ + (size_t) b * 32);
++                for (int i = 0; i < 32; ++i) {
++                    const uint32_t u = (uint32_t) sb[i] << 16;
++                    std::memcpy(&v[i], &u, 4);
++                }
++                const size_t blk = ((size_t) l * (size_t) n_expert_ + (size_t) e) * (size_t) NB + (size_t) b;
++                quantize_router_block(v, rq.data() + blk * 16, rs[blk]);
++            }
++        }
++    }
++    n_layers = n_layers_;
++    n_expert = n_expert_;
++    n_embd = n_embd_;
++    pool = pool_;
++    blob_fn = fn;
++    blob_ctx = ctx;
++    top_n = std::clamp(top_n_, 1, kMaxTop);
++    res.resize((size_t) n_expert_);
++    return true;
++}
++
++bool CpuWarm::init_f32(int n_layers_, int n_expert_, int n_embd_, const float* const* layers,
++                       ExpertPool* pool_, BlobFn fn, void* ctx, int top_n_) {
++    stop();
++    if (n_layers_ <= 0 || n_expert_ <= 0 || n_expert_ > kMaxExperts || n_embd_ <= 0 || (n_embd_ % 32) != 0 ||
++        layers == nullptr || pool_ == nullptr || fn == nullptr) {
++        return false;
++    }
++    const int NB = n_embd_ / 32;
++    rq.assign((size_t) n_layers_ * (size_t) n_expert_ * (size_t) (n_embd_ / 2), 0);
++    rs.assign((size_t) n_layers_ * (size_t) n_expert_ * (size_t) NB, 0.0f);
++    for (int l = 0; l < n_layers_; ++l) {
++        const float* src = layers[l];
++        if (src == nullptr) { rq.clear(); rs.clear(); return false; }
++        for (int e = 0; e < n_expert_; ++e) {
++            for (int b = 0; b < NB; ++b) {
++                const float* sb = src + ((size_t) e * (size_t) n_embd_ + (size_t) b * 32);
++                const size_t blk = ((size_t) l * (size_t) n_expert_ + (size_t) e) * (size_t) NB + (size_t) b;
++                quantize_router_block(sb, rq.data() + blk * 16, rs[blk]);
++            }
++        }
++    }
++    n_layers = n_layers_;
++    n_expert = n_expert_;
++    n_embd = n_embd_;
++    pool = pool_;
++    blob_fn = fn;
++    blob_ctx = ctx;
++    top_n = std::clamp(top_n_, 1, kMaxTop);
++    res.resize((size_t) n_expert_);
++    return true;
++}
++
++void CpuWarm::trigger(int next_layer, const float* x_f, int n_tok_, int k_,
++                      const int32_t* res_row, size_t down_off_, size_t bytes_) {
++    if (!enabled() || next_layer < 0 || next_layer >= n_layers || x_f == nullptr || n_tok_ <= 0 ||
++        k_ <= 0 || res_row == nullptr || bytes_ == 0 || pool->workers() <= 1) {
++        return;
++    }
++    pool->idle_stop();
++    layer = next_layer;
++    n_tok = n_tok_;
++    k = k_;
++    down_off = std::min(down_off_, bytes_);
++    bytes = bytes_;
++    const int NB = n_embd / 32;
++    const size_t need_xq = (size_t) n_tok * (size_t) n_embd;
++    const size_t need_xs = (size_t) n_tok * (size_t) NB;
++    const size_t need_lg = (size_t) n_tok * (size_t) n_expert;
++    if (xq.size() < need_xq) xq.resize(need_xq);
++    if (xs.size() < need_xs) xs.resize(need_xs);
++    if (logits.size() < need_lg) logits.resize(need_lg);
++    std::memcpy(res.data(), res_row, (size_t) n_expert * sizeof(int32_t));
++#if defined(__AVX2__)
++    if (cpu_avx2_ok()) quantize_x_avx2(x_f, n_tok, n_embd, xq.data(), xs.data());
++    else quantize_x_scalar(x_f, n_tok, n_embd, xq.data(), xs.data());
++#else
++    quantize_x_scalar(x_f, n_tok, n_embd, xq.data(), xs.data());
++#endif
++    arrive.store(0, std::memory_order_relaxed);
++    ready.store(0, std::memory_order_relaxed);
++    n_picks = 0;
++    pool->idle_start(&warm_job, this, 2 * pool->workers());
++}
++
++}  // namespace strata::kernels::cpu
+diff --git a/engine/src/kernels/cpu/pool.cpp b/engine/src/kernels/cpu/pool.cpp
+index 7a392e3..edc6f8d 100644
+--- a/engine/src/kernels/cpu/pool.cpp
++++ b/engine/src/kernels/cpu/pool.cpp
+@@ -1130,6 +1130,7 @@ void ExpertPool::diag_pool_print(const char* why) {
+ }
+ 
+ ExpertPool::~ExpertPool() {
++    idle_stop();
+     if (diag_pool_on() && dg_calls_ > 0) diag_pool_print("end");
+     const ExpertPool* self = this;
+     g_diag_pool.compare_exchange_strong(self, nullptr);
+@@ -1211,7 +1212,7 @@ void ExpertPool::worker(int id) {
+         if (stop_.load(std::memory_order_acquire)) return;
+         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
+         seen = epoch_.load(std::memory_order_acquire);
+-        if (diag_pool_on() && mode_ >= 5)
++        if (diag_pool_on() && mode_ >= 5 && mode_ <= 7)
+             dg_w_[(size_t) id].wake.fetch_add(now_ns() - dg_pub_ns_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+         parked_of(id).fetch_sub(1, std::memory_order_acq_rel);   // leaving the park
+ 
+@@ -1326,7 +1327,7 @@ uint32_t ExpertPool::begin_batch(int n) {
+             ns.head.store(pack_head(e, (uint32_t) ns.tasks, 0), std::memory_order_release);
+         }
+         pub_ns_ = now_ns();
+-    } else if (ccd_on_ && !per_worker_ && mode_ != 0 && n >= 2 && !(mode_ == 7 && dep_nb_ < 2)) {
++    } else if (ccd_on_ && !per_worker_ && mode_ != 0 && mode_ != 10 && n >= 2 && !(mode_ == 7 && dep_nb_ < 2)) {
+         ccd_batch_ = true;
+         int c0 = 0, c1 = 0;
+         if (mode_ == 7) {
+@@ -1373,6 +1374,7 @@ uint32_t ExpertPool::begin_batch(int n) {
+ }
+ 
+ void ExpertPool::wait_parked(const char* what) {
++    idle_stop();
+     hstate_.store(kWaitParked, std::memory_order_relaxed);
+     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+     if (pf_inflight_)   // a prefetch still reading stops at its next check; the batch below must not wait for it
+@@ -1510,7 +1512,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
+         if (!sliced && done_ccd < 0) ci = claim(epoch);
+         if (ci < 0) break;
+         const uint32_t i = (uint32_t) ci;
+-        const bool dg_task = diag_pool_on() && mode_ >= 5;
++        const bool dg_task = diag_pool_on() && mode_ >= 5 && mode_ <= 7;
+         const int64_t dg_t0 = dg_task ? now_ns() : 0;
+         if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
+         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
+@@ -1525,6 +1527,8 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
+             const int e = (int) i / parts_b_, part = (int) i % parts_b_;
+             const int r0 = H * part / parts_b_, r1 = H * (part + 1) / parts_b_;
+             s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
++        } else if (mode_ == 10) {
++            idle_fn_(idle_ctx_, (int) i, n_, idle_halt_);
+         } else if (mode_ == 8) {
+             range_fn_(range_ctx_, (int) i);
+         } else if (mode_ == 7) {
+@@ -1631,6 +1635,37 @@ void ExpertPool::dep_task(int i) {
+         native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+ }
+ 
++void ExpertPool::idle_start(IdleFn fn, void* ctx, int jobs) {
++    if (n_ <= 1 || fn == nullptr) return;
++    wait_parked("before an idle batch");
++    per_worker_ = false;
++    idle_fn_ = fn;
++    idle_ctx_ = ctx;
++    idle_halt_.store(false, std::memory_order_relaxed);
++    mode_ = 10;
++    njobs_ = jobs > 0 ? jobs : n_;
++    idle_live_ = true;
++    begin_batch(njobs_);   // host does not drain it; idle_stop() / wait_parked() cancels it before the next batch
++}
++
++void ExpertPool::idle_stop() {
++    if (!idle_live_) return;
++    idle_halt_.store(true, std::memory_order_release);
++    // Exhaust head_ atomically so no further worker can claim an idle job; wait only for already-claimed jobs.
++    uint64_t h = head_.load(std::memory_order_acquire);
++    uint32_t claimed = 0;
++    for (;;) {
++        const uint32_t n = (uint32_t) (h >> 16) & 0xffffu, i = (uint32_t) h & 0xffffu;
++        claimed = i < n ? i : n;
++        if (i >= n || head_.compare_exchange_weak(h, (h & ~(uint64_t) 0xffffu) | n, std::memory_order_acq_rel,
++                                                  std::memory_order_acquire))
++            break;
++    }
++    wait_done((int) claimed);
++    idle_live_ = false;
++    mode_ = 0;
++}
++
+ void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
+     if (n_tasks <= 0 || fn == nullptr) return;
+     if (n_ <= 0 || n_tasks == 1) {
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 128d056..b8a8125 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1,5 +1,6 @@
+ #include "strata/core/logit_bias.hpp"
+ #include "strata/core/tap_plan.hpp"
++#include "strata/kernels/cpu/cpu_warm.hpp"
+ // src/program/generate.cpp - P2.S6: `strata generate`.
+ //
+ // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
+@@ -1619,8 +1620,17 @@ struct Drive {
+     strata::core::FileExpertSource* l3_src = nullptr;
+     const strata::core::ArenaExpertSource* l3_arena = nullptr;
+     int l3_top = 4;
++    /// STRATA_CPU_WARM=1..4 (opt-in, default 0): Basalt-style 4-bit router L3 pre-warming compatible with DEP & CCD-local
++    strata::kernels::cpu::CpuWarm cpu_warm;
+ };
+ 
++static const uint8_t* warm_blob_file(void* ctx, int layer, int expert) {
++    return ((strata::core::FileExpertSource*) ctx)->resident_blob(layer, expert);
++}
++static const uint8_t* warm_blob_arena(void* ctx, int layer, int expert) {
++    return ((const strata::core::ArenaExpertSource*) ctx)->blob_at(layer, expert);
++}
++
+ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
+                 float* out) {
+     Drive* t = (Drive*) user;
+@@ -1676,6 +1686,11 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
+         if (fsrc != nullptr) q.blob = [fsrc, nl](int e) { return fsrc->resident_blob(nl, e); };
+         else q.blob = [asrc, nl](int e) { return asrc->blob_at(nl, e); };
+         t->d.pool->prefetch_next(q, x_f, t->d.host_res + (size_t) nl * (size_t) t->d.n_expert);
++    } else if (t->cpu_warm.enabled() && !t->d.failed && t->d.host_res != nullptr && layer + 1 < t->cpu_warm.n_layers) {
++        const int64_t nl = layer + 1;
++        const auto& nfmt = strata::kernels::cpu::expert_layout().fmt[(size_t) nl];
++        t->cpu_warm.trigger((int) nl, x_f, (int) n_tok, (int) k,
++                            t->d.host_res + (size_t) nl * (size_t) t->d.n_expert, nfmt.down_off, nfmt.bytes);
+     }
+     // the routing trace for the serve path: the same record format drive_pool writes (layer, k, ids, weights),
+     // one record per token.  The multi dispatch fuses the router weights into the kernel and does not surface
+@@ -10726,6 +10741,64 @@ int main(int argc, char** argv) {
+                 std::fprintf(stderr, "strata generate: L3 prefetch off (needs the RAM copy, AVX2, one GPU and BF16 routers)\n");
+             }
+         }
++        // STRATA_CPU_WARM=1..4 (opt-in, default 0): Basalt-style 4-bit router L3 pre-warming on parked workers.
++        // Works with STRATA_POOL_DEP=1 and STRATA_POOL_CCD_LOCAL=1 (unlike STRATA_L3_PF which forces static slices).
++        if (const char* warm_env = std::getenv("STRATA_CPU_WARM"); warm_env != nullptr && std::atoi(warm_env) > 0) {
++            const int warm_top = std::clamp(std::atoi(warm_env), 1, strata::kernels::cpu::CpuWarm::kMaxTop);
++            auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp);
++            auto* asrc = dynamic_cast<strata::core::ArenaExpertSource*>(srcp);
++            bool ok = !o.no_pool && !pool.static_slices() && strata::kernels::cpu::expert_layout().native &&
++                      stages.empty() && pool.workers() > 1 && (fsrc != nullptr || asrc != nullptr) &&
++                      g.n_expert <= strata::kernels::cpu::CpuWarm::kMaxExperts && (g.n_embd % 32) == 0;
++            strata::kernels::cpu::CpuWarm::BlobFn bfn = fsrc != nullptr ? &warm_blob_file : &warm_blob_arena;
++            void* bctx = fsrc != nullptr ? (void*) fsrc : (void*) asrc;
++            if (ok) {
++                const strata::core::WeightRef* w0 = wt.find("blk.0.ffn_gate_inp.weight");
++                const bool is_bf16 = w0 != nullptr && w0->kind == strata::core::WeightKind::Bf16InF32 &&
++                                     w0->bytes == (uint64_t) (g.n_expert * g.n_embd) * 2;
++                const bool is_f32 = w0 != nullptr && w0->kind == strata::core::WeightKind::F32 &&
++                                    w0->bytes == (uint64_t) (g.n_expert * g.n_embd) * 4;
++                if (is_bf16) {
++                    std::vector<std::vector<uint16_t>> host_r((size_t) g.n_layers);
++                    std::vector<const uint16_t*> ptrs((size_t) g.n_layers, nullptr);
++                    for (int64_t l = 0; l < g.n_layers && ok; ++l) {
++                        const strata::core::WeightRef* w = wt.find("blk." + std::to_string(l) + ".ffn_gate_inp.weight");
++                        ok = w != nullptr && w->kind == strata::core::WeightKind::Bf16InF32 &&
++                             w->bytes == (uint64_t) (g.n_expert * g.n_embd) * 2;
++                        if (!ok) break;
++                        host_r[(size_t) l].resize((size_t) (g.n_expert * g.n_embd));
++                        ok = cudaMemcpy(host_r[(size_t) l].data(), w->data, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
++                        ptrs[(size_t) l] = host_r[(size_t) l].data();
++                    }
++                    if (ok) ok = drive.cpu_warm.init_bf16((int) g.n_layers, (int) g.n_expert, (int) g.n_embd,
++                                                          ptrs.data(), &pool, bfn, bctx, warm_top);
++                } else if (is_f32) {
++                    std::vector<std::vector<float>> host_r((size_t) g.n_layers);
++                    std::vector<const float*> ptrs((size_t) g.n_layers, nullptr);
++                    for (int64_t l = 0; l < g.n_layers && ok; ++l) {
++                        const strata::core::WeightRef* w = wt.find("blk." + std::to_string(l) + ".ffn_gate_inp.weight");
++                        ok = w != nullptr && w->kind == strata::core::WeightKind::F32 &&
++                             w->bytes == (uint64_t) (g.n_expert * g.n_embd) * 4;
++                        if (!ok) break;
++                        host_r[(size_t) l].resize((size_t) (g.n_expert * g.n_embd));
++                        ok = cudaMemcpy(host_r[(size_t) l].data(), w->data, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
++                        ptrs[(size_t) l] = host_r[(size_t) l].data();
++                    }
++                    if (ok) ok = drive.cpu_warm.init_f32((int) g.n_layers, (int) g.n_expert, (int) g.n_embd,
++                                                         ptrs.data(), &pool, bfn, bctx, warm_top);
++                } else {
++                    ok = false;
++                }
++            }
++            if (ok) {
++                const double mib = (double) (drive.cpu_warm.rq.size() + drive.cpu_warm.rs.size() * sizeof(float)) / (1024.0 * 1024.0);
++                std::fprintf(stderr, "strata generate: CPU L3 warm-up on (STRATA_CPU_WARM=%d): 4-bit routers %.1f MiB in RAM\n",
++                             warm_top, mib);
++            } else {
++                (void) cudaGetLastError();
++                std::fprintf(stderr, "strata generate: CPU L3 warm-up off (needs RAM copy, native experts, single GPU, BF16/F32 routers, no static slices)\n");
++            }
++        }
+     }
+ 
+     // **THE MISALIGNMENT WARNING THAT STOOD HERE IS GONE, BECAUSE THE MISALIGNMENT IS FIXED.**

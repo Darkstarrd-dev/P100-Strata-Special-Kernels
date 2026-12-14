@@ -1,0 +1,879 @@
+diff --git a/terminal/serve/responses.py b/terminal/serve/responses.py
+index e648d41..90395cb 100644
+--- a/terminal/serve/responses.py
++++ b/terminal/serve/responses.py
+@@ -665,6 +665,7 @@ class Assembler:
+         self.prompt_tokens = prompt_tokens
+         self.seq = 0
+         self.item = None                             # the open output item
++        self._chunks: list[str] = []                 # buffered text deltas for the open item (O(N) flush)
+         self.json_text = []                          # structured output: the answer, held until it is checked
+         self.called = False                          # a tool call was made: this turn is not the final answer
+         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
+@@ -687,7 +688,21 @@ class Assembler:
+         self.seq += 1
+         return e
+ 
++    def _flush_text(self) -> None:
++        """Materialize buffered deltas into the open item before reading or closing it."""
++        if not self._chunks or self.item is None:
++            return
++        chunk = "".join(self._chunks)
++        self._chunks.clear()
++        kind = self.item["type"]
++        if kind in ("message", "reasoning"):
++            part = self.item["content"][0]
++            part["text"] = part["text"] + chunk if part["text"] else chunk
++        elif kind == "function_call":
++            self.item["arguments"] = self.item["arguments"] + chunk if self.item["arguments"] else chunk
++
+     def snapshot(self) -> dict:
++        self._flush_text()
+         return copy.deepcopy(self.response)
+ 
+     def start(self) -> list[dict]:
+@@ -701,6 +716,7 @@ class Assembler:
+     def _open(self, item) -> list[dict]:
+         self.response["output"].append(item)
+         self.item = item
++        self._chunks.clear()
+         out = [self.event("response.output_item.added", output_index=self.index, item=copy.deepcopy(item))]
+         if item["type"] == "message":
+             part = {"type": "output_text", "text": "", "annotations": [], "logprobs": []}
+@@ -714,10 +730,11 @@ class Assembler:
+         return len(self.response["output"]) - 1
+ 
+     def close(self, status=None) -> list[dict]:
+-        item, self.item = self.item, None
+-        if item is None:
++        if self.item is None:
+             return []
+-        at, out = self.response["output"].index(item), []
++        self._flush_text()
++        item, self.item = self.item, None
++        at, out = self.index, []
+         item["status"] = status or ("incomplete" if item["type"] in CALL_ITEMS else "completed")
+         if item["type"] == "message":
+             part = item["content"][0]
+@@ -751,7 +768,7 @@ class Assembler:
+                 out += self.close()
+                 out += self._open({"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": [],
+                                    "content": [{"type": "reasoning_text", "text": ""}]})
+-            self.item["content"][0]["text"] += ev.text
++            self._chunks.append(ev.text)
+             out.append(self.event("response.reasoning_text.delta", item_id=self.item["id"], output_index=self.index,
+                                   content_index=0, delta=ev.text))
+         elif kind == "content":
+@@ -765,7 +782,7 @@ class Assembler:
+                 out += self.close()
+                 out += self._open({"id": new_id("msg"), "type": "message", "status": "in_progress",
+                                    "role": "assistant", "content": []})
+-            self.item["content"][0]["text"] += ev.text
++            self._chunks.append(ev.text)
+             out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
+                                   content_index=0, delta=ev.text, logprobs=[]))
+         elif kind == "tool_start":
+@@ -777,7 +794,8 @@ class Assembler:
+             if item is None or item.get("call_id") != ev.call.id:
+                 return out
+             if item["type"] == "function_call":         # a custom tool's input is sent whole, at its end
+-                item["arguments"] += ev.text
++                if ev.text:
++                    self._chunks.append(ev.text)
+                 out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
+                                       output_index=self.index, delta=ev.text))
+         elif kind == "tool_call":
+@@ -883,6 +901,7 @@ class Assembler:
+     def failed(self, message: str, code: str = "server_error") -> dict:
+         """response.failed: an error after the stream started (the HTTP status is already sent)."""
+         if self.item is not None:
++            self._flush_text()
+             self.item["status"] = "incomplete"
+             self.item = None
+         self.response["status"] = "failed"
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 5623964..191104d 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -7424,6 +7424,15 @@ def structured_chunks(chunks, validator):
+ 
+ 
+ # ------------------------------------------------------------------------------------------------ Anthropic
++_ANTHROPIC_EVENT_BLOCK_KIND = {
++    "reasoning": "thinking",
++    "content": "text",
++    "tool_call": "tool_use",
++    "tool_start": "tool_use",
++}
++_ANTHROPIC_STOP_REASON = {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}
++
++
+ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False):
+     mid = "msg_" + uuid.uuid4().hex[:24]
+     yield "message_start", {"type": "message_start", "message": {
+@@ -7437,52 +7446,56 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
+     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
+     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True,
+                            deferred=deferred):
+-        if kind == "ping":
+-            yield None
+-            continue
+         if kind == "event":
+             ev: Event = x
+-            if ev.kind == "tool_args":
++            ev_kind = ev.kind
++            if ev_kind == "tool_args":
+                 yield "content_block_delta", {"type": "content_block_delta", "index": index,
+                                               "delta": {"type": "input_json_delta", "partial_json": ev.text}}
+                 continue
+-            if ev.kind == "tool_call" and ev.call.id in streamed:
++            if ev_kind == "tool_call" and ev.call.id in streamed:
+                 finished.add(ev.call.id)
+                 continue
+-            want = {"reasoning": "thinking", "content": "text", "tool_call": "tool_use", "tool_start": "tool_use"}[ev.kind]
+-            if ev.kind not in ("tool_call", "tool_start") and not ev.text:
++            want = _ANTHROPIC_EVENT_BLOCK_KIND[ev_kind]
++            if want != "tool_use":
++                text = ev.text
++                if not text:
++                    continue
++                if open_kind != want:
++                    if open_kind is not None:
++                        yield close()
++                    index += 1
++                    open_kind = want
++                    block = {"type": "thinking", "thinking": "", "signature": ""} if want == "thinking" else {"type": "text", "text": ""}
++                    yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
++                if want == "thinking":
++                    yield "content_block_delta", {"type": "content_block_delta", "index": index,
++                                                  "delta": {"type": "thinking_delta", "thinking": text}}
++                else:
++                    yield "content_block_delta", {"type": "content_block_delta", "index": index,
++                                                  "delta": {"type": "text_delta", "text": text}}
+                 continue
+-            if ev.kind == "tool_start":
++            if ev_kind == "tool_start":
+                 streamed.add(ev.call.id)
+                 used_tool = True
+-            if open_kind != want or want == "tool_use":
+-                if open_kind is not None:
+-                    yield close()
+-                index += 1
+-                open_kind = want
+-                block = {"thinking": {"type": "thinking", "thinking": "", "signature": ""},
+-                         "text": {"type": "text", "text": ""},
+-                         "tool_use": {"type": "tool_use", "id": ev.call.id if ev.call else "", "name":
+-                                      ev.call.name if ev.call else "", "input": {}}}[want]
+-                yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
+-            if want == "thinking":
+-                yield "content_block_delta", {"type": "content_block_delta", "index": index,
+-                                              "delta": {"type": "thinking_delta", "thinking": ev.text}}
+-            elif want == "text":
+-                yield "content_block_delta", {"type": "content_block_delta", "index": index,
+-                                              "delta": {"type": "text_delta", "text": ev.text}}
+-            elif ev.kind == "tool_start":
+-                pass                                # its input follows as tool_args pieces
+-            else:
++            if open_kind is not None:
++                yield close()
++            index += 1
++            open_kind = "tool_use"
++            block = {"type": "tool_use", "id": ev.call.id if ev.call else "", "name": ev.call.name if ev.call else "", "input": {}}
++            yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
++            if ev_kind != "tool_start":
+                 used_tool = True
+                 yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
+                     "type": "input_json_delta", "partial_json": json.dumps(ev.call.arguments, ensure_ascii=False)}}
++        elif kind == "ping":
++            yield None
+         else:
+             if open_kind is not None:
+                 yield close()
+             stop = "stop_sequence" if x.get("stop_sequence") is not None else \
+                 "tool_use" if used_tool and streamed <= finished and x["finish"] == "stop" else \
+-                {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]]
++                _ANTHROPIC_STOP_REASON[x["finish"]]
+             # the final counts (message_start could only say the whole prompt): what was read now stays for the next
+             # request, a cache write; input_tokens keeps the last token, as 0 makes Claude Code count the prompt twice (#1013)
+             whole = max(len(ids), int(x.get("prompt_tokens") or 0))     # (pictures: their tokens count)
+diff --git a/terminal/serve/server_parts/anthropic_api.py b/terminal/serve/server_parts/anthropic_api.py
+index 10157ab..6bb563e 100644
+--- a/terminal/serve/server_parts/anthropic_api.py
++++ b/terminal/serve/server_parts/anthropic_api.py
+@@ -7,6 +7,22 @@ import json
+ 
+ def anthropic_collect(events) -> dict:
+     msg, blocks = None, []
++    text_parts: list[str] = []
++    thinking_parts: list[str] = []
++    json_parts: list[str] | None = None
++
++    def flush_open() -> None:
++        nonlocal json_parts
++        if not blocks:
++            return
++        b = blocks[-1]
++        if text_parts:
++            b["text"] = (b.get("text") or "") + "".join(text_parts)
++            text_parts.clear()
++        if thinking_parts:
++            b["thinking"] = (b.get("thinking") or "") + "".join(thinking_parts)
++            thinking_parts.clear()
++
+     for item in events:
+         if item is None:                           # a heartbeat
+             continue
+@@ -14,21 +30,30 @@ def anthropic_collect(events) -> dict:
+         if name == "message_start":
+             msg = e["message"]
+         elif name == "content_block_start":
++            flush_open()
++            json_parts = None
+             blocks.append(dict(e["content_block"]))
+         elif name == "content_block_delta":
+-            d, b = e["delta"], blocks[-1]
+-            if d["type"] == "text_delta":
+-                b["text"] += d["text"]
+-            elif d["type"] == "thinking_delta":
+-                b["thinking"] += d["thinking"]
+-            else:                                  # input_json_delta pieces: parsed when complete
+-                b["_json"] = b.get("_json", "") + d["partial_json"]
+-        elif name == "content_block_stop" and blocks and "_json" in blocks[-1]:
+-            b = blocks[-1]
+-            try:
+-                b["input"] = json.loads(b.pop("_json") or "{}")
+-            except ValueError:                     # a call the output ended inside (#211): it has no input to give
+-                blocks.pop()
++            d = e["delta"]
++            dtype = d["type"]
++            if dtype == "text_delta":
++                text_parts.append(d["text"])
++            elif dtype == "thinking_delta":
++                thinking_parts.append(d["thinking"])
++            else:                                  # input_json_delta pieces: parsed when complete (O(N))
++                if json_parts is None:
++                    json_parts = []
++                json_parts.append(d["partial_json"])
++        elif name == "content_block_stop":
++            flush_open()
++            if blocks and json_parts is not None:
++                b = blocks[-1]
++                raw = "".join(json_parts)
++                json_parts = None
++                try:
++                    b["input"] = json.loads(raw or "{}")
++                except ValueError:                 # a call the output ended inside (#211): it has no input to give
++                    blocks.pop()
+         elif name == "message_delta":
+             msg["stop_reason"] = e["delta"]["stop_reason"]
+             msg["stop_sequence"] = e["delta"].get("stop_sequence")
+@@ -37,6 +62,7 @@ def anthropic_collect(events) -> dict:
+                 msg["strata_rejected_tool_calls"] = e["strata_rejected_tool_calls"]
+             if e.get("strata_unread_tool_markup"):
+                 msg["strata_unread_tool_markup"] = e["strata_unread_tool_markup"]
++    flush_open()
+     for i in range(len(blocks) - 1):    # a turn with no </think>: the text is the answer; it is not also a thinking block
+         a, b = blocks[i], blocks[i + 1]
+         if a.get("type") == "thinking" and b.get("type") == "text" and a.get("thinking", "").strip() == b.get("text", "").strip():
+diff --git a/terminal/serve/server_parts/openai_api.py b/terminal/serve/server_parts/openai_api.py
+index 961b71a..15b3c74 100644
+--- a/terminal/serve/server_parts/openai_api.py
++++ b/terminal/serve/server_parts/openai_api.py
+@@ -168,29 +168,52 @@ def openai_collect(chunks) -> dict:
+             continue
+         if c.get("strata_mcp"):
+             mcp.append(c["strata_mcp"])
+-        for k, v in (c["choices"][0].get("logprobs") or {}).items():
+-            lps.setdefault(k, []).extend(v)
+-        d = c["choices"][0]["delta"]
+-        content.append(d.get("content") or "")
+-        reasoning.append(d.get("reasoning_content") or "")
+-        for tc in d.get("tool_calls") or []:       # streamed calls arrive in pieces: merge them by index
+-            cur = by_index.setdefault(tc.get("index", len(by_index)), {"id": None, "type": "function",
+-                                                                        "function": {"name": "", "arguments": ""}})
+-            cur["id"] = tc.get("id") or cur["id"]
+-            fn = tc.get("function") or {}
+-            cur["function"]["name"] += fn.get("name") or ""
+-            cur["function"]["arguments"] += fn.get("arguments") or ""
++        choice0 = c["choices"][0]
++        choice_lp = choice0.get("logprobs")
++        if choice_lp:
++            for k, v in choice_lp.items():
++                lps.setdefault(k, []).extend(v)
++        d = choice0["delta"]
++        piece = d.get("content")
++        if piece:
++            content.append(piece)
++        rpiece = d.get("reasoning_content")
++        if rpiece:
++            reasoning.append(rpiece)
++        tcs = d.get("tool_calls")
++        if tcs:
++            for tc in tcs:                         # streamed calls arrive in pieces: merge them by index (O(N))
++                idx = tc.get("index", len(by_index))
++                cur = by_index.get(idx)
++                if cur is None:
++                    cur = [None, [], []]           # [id, name_parts, arg_parts]
++                    by_index[idx] = cur
++                tc_id = tc.get("id")
++                if tc_id:
++                    cur[0] = tc_id
++                fn = tc.get("function")
++                if fn:
++                    fn_name = fn.get("name")
++                    if fn_name:
++                        cur[1].append(fn_name)
++                    fn_args = fn.get("arguments")
++                    if fn_args:
++                        cur[2].append(fn_args)
+         last = c
+-    calls = [by_index[i] for i in sorted(by_index)]
++    calls = [{"id": by_index[i][0], "type": "function",
++              "function": {"name": "".join(by_index[i][1]), "arguments": "".join(by_index[i][2])}}
++             for i in sorted(by_index)]
+     if last["choices"][0]["finish_reason"] != "tool_calls":
+         calls = [c for c in calls if _is_json(c["function"]["arguments"])]   # a call the output ended inside (#211)
+     # null content only beside tool calls, as OpenAI sends it; a reply that ran out of tokens while thinking gets ""
+     # so strict OpenAI clients and proxies that require a string do not fail on it.
+-    msg = {"role": "assistant", "content": "".join(content) or (None if calls else "")}
+-    if "".join(reasoning).strip() and "".join(reasoning).strip() == "".join(content).strip():
+-        reasoning = []              # a turn with no </think>: the text is the answer; it is not also reasoning
+-    if "".join(reasoning):
+-        msg["reasoning_content"] = "".join(reasoning)
++    content_text = "".join(content)
++    reasoning_text = "".join(reasoning)
++    msg = {"role": "assistant", "content": content_text or (None if calls else "")}
++    if reasoning_text and reasoning_text.strip() and reasoning_text.strip() == content_text.strip():
++        reasoning_text = ""         # a turn with no </think>: the text is the answer; it is not also reasoning
++    if reasoning_text:
++        msg["reasoning_content"] = reasoning_text
+     if calls:
+         msg["tool_calls"] = calls
+     if mcp:
+diff --git a/terminal/tools/vision/own/CMakeLists.txt b/terminal/tools/vision/own/CMakeLists.txt
+index f0ebcb3..6711dcf 100644
+--- a/terminal/tools/vision/own/CMakeLists.txt
++++ b/terminal/tools/vision/own/CMakeLists.txt
+@@ -71,7 +71,7 @@ endif()
+ 
+ set(STB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../engine/third_party/stb" CACHE PATH "stb_image.h (third_party/stb)")
+ 
+-add_library(strata_vit_own STATIC gguf_lite.cpp vit_geometry.cpp image_prep.cpp image_resize.cpp vit_ref.cpp own_reader.cpp
++add_library(strata_vit_own STATIC gguf_lite.cpp vit_geometry.cpp image_prep.cpp image_resize.cpp image_resize_avx2.cpp vit_ref.cpp own_reader.cpp
+             vit_cpu.cpp cpu_ops.cpp cpu_kernels_scalar.cpp cpu_kernels_sse41.cpp cpu_kernels_avx.cpp cpu_kernels_avx2.cpp cpu_kernels_avx512.cpp cpu_kernels_neon.cpp)
+ find_package(Threads REQUIRED)
+ target_link_libraries(strata_vit_own PUBLIC Threads::Threads)
+@@ -110,15 +110,23 @@ if(NOT MSVC)
+   if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+     set_source_files_properties(cpu_kernels_sse41.cpp PROPERTIES COMPILE_OPTIONS "-O3;-msse4.1")
+     set_source_files_properties(cpu_kernels_avx.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx")
+-    set_source_files_properties(cpu_kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c")
++    set_source_files_properties(cpu_kernels_avx2.cpp image_resize_avx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c")
+     set_source_files_properties(cpu_kernels_avx512.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c;-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl")
+   else()
+-    set_source_files_properties(cpu_kernels_sse41.cpp cpu_kernels_avx.cpp cpu_kernels_avx2.cpp cpu_kernels_avx512.cpp PROPERTIES COMPILE_OPTIONS "-O3")
++    set_source_files_properties(cpu_kernels_sse41.cpp cpu_kernels_avx.cpp cpu_kernels_avx2.cpp image_resize_avx2.cpp cpu_kernels_avx512.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+   endif()
+ else()
+-  set_source_files_properties(cpu_kernels_avx.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")      # (the SSE4.1 tier needs no flag on x64)
+-  set_source_files_properties(cpu_kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
++  if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
++    set_source_files_properties(cpu_kernels_sse41.cpp PROPERTIES COMPILE_OPTIONS "/clang:-msse4.1")
++  endif()
++  set_source_files_properties(cpu_kernels_avx.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")      # (the SSE4.1 tier needs no flag on MSVC cl)
++  set_source_files_properties(cpu_kernels_avx2.cpp image_resize_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+   set_source_files_properties(cpu_kernels_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
++  option(STRATA_CPU_OPT_ZNVER3 "Tune AVX2 vision kernels for AMD Zen 3 (5950X)" OFF)
++  if(STRATA_CPU_OPT_ZNVER3 AND CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
++    set_property(SOURCE cpu_kernels_avx2.cpp image_resize_avx2.cpp vit_cpu.cpp cpu_ops.cpp APPEND
++                 PROPERTY COMPILE_OPTIONS "/clang:-O3;/clang:-march=znver3;/clang:-mtune=znver3;/clang:-mbmi2;/clang:-mfma;/clang:-mf16c")
++  endif()
+ endif()
+ target_include_directories(strata_vit_own PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+ target_include_directories(strata_vit_own PRIVATE ${STB_DIR})
+@@ -181,11 +189,12 @@ add_executable(strata-vision-own-prep-check test_image_prep.cpp)
+ target_link_libraries(strata-vision-own-prep-check PRIVATE strata_vit_own)
+ add_executable(strata-vision-own-compare compare_sve.cpp)
+ # the clean resize (smart_resize, Pillow-exact bicubic, padded resize) against the frozen vectors (tests/data/clean_p2/image-vectors); no library needed
+-add_executable(strata-vision-own-resize-vectors image_resize_vectors_test.cpp image_resize.cpp)
++add_executable(strata-vision-own-resize-vectors image_resize_vectors_test.cpp image_resize.cpp image_resize_avx2.cpp)
++target_compile_features(strata-vision-own-resize-vectors PRIVATE cxx_std_17)
+ if(NOT MSVC)
+-  target_compile_options(strata-vision-own-resize-vectors PRIVATE -ffp-contract=off)
++  set_source_files_properties(image_resize.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+ else()
+-  target_compile_options(strata-vision-own-resize-vectors PRIVATE /fp:precise)
++  set_source_files_properties(image_resize.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
+ endif()
+ if(NOT STRATA_VIT_OWN_STANDALONE)
+   set_target_properties(strata-vision-own strata-vision-own-test strata-vision-own-cpu-test strata-vision-own-prep-check strata-vision-own-compare strata-vision-own-resize-vectors PROPERTIES EXCLUDE_FROM_ALL ON)
+diff --git a/terminal/tools/vision/own/image_resize.cpp b/terminal/tools/vision/own/image_resize.cpp
+index 05c091a..e576df4 100644
+--- a/terminal/tools/vision/own/image_resize.cpp
++++ b/terminal/tools/vision/own/image_resize.cpp
+@@ -8,12 +8,18 @@
+ // Compile this file without float contraction (-ffp-contract=off): the filter weights are double expressions whose last bit
+ // can decide a fixed-point rounding.  (x86-64 builds without -mfma are fine as they are.)
+ #include "image_prep.h"
++#include "image_resize_internal.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdint>
+ #include <cstring>
+ #include <vector>
++#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
++#include <intrin.h>
++#elif defined(__x86_64__) || defined(__i386__)
++#include <cpuid.h>
++#endif
+ 
+ #if defined(__clang__)
+ #pragma STDC FP_CONTRACT OFF
+@@ -23,7 +29,27 @@ namespace strata_vit {
+ 
+ namespace {
+ 
+-constexpr int kPrecisionBits = 32 - 8 - 2;  // fixed-point fraction bits of the weights
++constexpr int kPrecisionBits = detail::kPrecisionBits;  // fixed-point fraction bits of the weights
++
++#if defined(__x86_64__) || defined(_M_X64)
++inline bool cpu_has_avx2_resize() {
++    static const bool ok = [] {
++#if defined(_MSC_VER)
++        int info[4] = {};
++        __cpuid(info, 0);
++        if (info[0] < 7) return false;
++        __cpuid(info, 1);
++        if ((info[2] & (1 << 27)) == 0) return false;  // OSXSAVE
++        if ((_xgetbv(0) & 6) != 6) return false;        // XMM + YMM
++        __cpuidex(info, 7, 0);
++        return (info[1] & (1 << 5)) != 0;               // AVX2
++#else
++        return __builtin_cpu_supports("avx2");
++#endif
++    }();
++    return ok;
++}
++#endif
+ 
+ // Keys cubic convolution kernel, a = -0.5
+ inline double cubic_weight(double x) {
+@@ -49,12 +75,7 @@ inline double cubic_weight(double x) {
+ 
+ // weights of one pass along one axis: for output index o, the source span [first[o], first[o] + count[o]) and
+ // count[o] integer weights starting at w[o * stride]
+-struct Taps {
+-    int stride = 0;
+-    std::vector<int> first;
+-    std::vector<int> count;
+-    std::vector<int32_t> w;
+-};
++using Taps = detail::ResizeTaps;
+ 
+ Taps make_taps(int in_size, int out_size) {
+     Taps t;
+@@ -101,6 +122,12 @@ inline uint8_t clip_fixed(int64_t acc) {
+ // one pass along x: src (w x h) -> dst (out_w x h)
+ void pass_x(const uint8_t* src, int w, int h, uint8_t* dst, int out_w) {
+     const Taps t = make_taps(w, out_w);
++#if defined(__x86_64__) || defined(_M_X64)
++    if (cpu_has_avx2_resize()) {
++        detail::pass_x_avx2(src, w, h, dst, out_w, t);
++        return;
++    }
++#endif
+     for (int y = 0; y < h; ++y) {
+         const uint8_t* row = src + (size_t)y * w * 3;
+         uint8_t* orow = dst + (size_t)y * out_w * 3;
+@@ -124,6 +151,12 @@ void pass_x(const uint8_t* src, int w, int h, uint8_t* dst, int out_w) {
+ // one pass along y: src (w x h) -> dst (w x out_h)
+ void pass_y(const uint8_t* src, int w, int h, uint8_t* dst, int out_h) {
+     const Taps t = make_taps(h, out_h);
++#if defined(__x86_64__) || defined(_M_X64)
++    if (cpu_has_avx2_resize()) {
++        detail::pass_y_avx2(src, w, out_h, dst, t);
++        return;
++    }
++#endif
+     const size_t rb = (size_t)w * 3;
+     for (int o = 0; o < out_h; ++o) {
+         const int32_t* k = &t.w[(size_t)o * (size_t)t.stride];
+diff --git a/terminal/tools/vision/own/image_resize_avx2.cpp b/terminal/tools/vision/own/image_resize_avx2.cpp
+new file mode 100644
+index 0000000..86a3e19
+--- /dev/null
++++ b/terminal/tools/vision/own/image_resize_avx2.cpp
+@@ -0,0 +1,344 @@
++// tools/vision/own/image_resize_avx2.cpp - AVX2 bit-exact separable bicubic resampler (22-bit fixed point).
++// Ported from Basalt commit 5b13a46 (preprocess_avx2.cpp); byte-for-byte identical to scalar pass_x / pass_y.
++#include "image_resize_internal.h"
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
++#include <immintrin.h>
++
++namespace strata_vit::detail {
++
++namespace {
++
++inline uint8_t clip8_scalar(int32_t v) {
++    return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
++}
++
++inline __m256i combine128(__m128i lo, __m128i hi) {
++    return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
++}
++
++void transpose_8rows_rgb(const uint8_t* const rows[8], int iw, int in_lo, int in_hi, uint8_t* buf) {
++    int c = in_lo;
++    const int c_simd_end = (std::min)(in_hi - 3, iw - 5);
++    for (; c < c_simd_end; c += 4) {
++        const size_t off = static_cast<size_t>(c) * 3;
++        const __m256i m04 = combine128(
++            _mm_loadu_si128(reinterpret_cast<const __m128i*>(rows[0] + off)),
++            _mm_loadu_si128(reinterpret_cast<const __m128i*>(rows[4] + off)));
++        const __m256i m15 = combine128(
++            _mm_loadu_si128(reinterpret_cast<const __m128i*>(rows[1] + off)),
++            _mm_loadu_si128(reinterpret_cast<const __m128i*>(rows[5] + off)));
++        const __m256i m26 = combine128(
++            _mm_loadu_si128(reinterpret_cast<const __m128i*>(rows[2] + off)),
++            _mm_loadu_si128(reinterpret_cast<const __m128i*>(rows[6] + off)));
++        const __m256i m37 = combine128(
++            _mm_loadu_si128(reinterpret_cast<const __m128i*>(rows[3] + off)),
++            _mm_loadu_si128(reinterpret_cast<const __m128i*>(rows[7] + off)));
++
++        const __m256i a0 = _mm256_unpacklo_epi8(m04, m15);
++        const __m256i a1 = _mm256_unpackhi_epi8(m04, m15);
++        const __m256i a2 = _mm256_unpacklo_epi8(m26, m37);
++        const __m256i a3 = _mm256_unpackhi_epi8(m26, m37);
++
++        const __m256i b0 = _mm256_unpacklo_epi16(a0, a2);
++        const __m256i b1 = _mm256_unpackhi_epi16(a0, a2);
++        const __m256i b2 = _mm256_unpacklo_epi16(a1, a3);
++
++        uint8_t* out = buf + static_cast<size_t>(c - in_lo) * 24;
++        const __m128i b0_lo = _mm256_castsi256_si128(b0);
++        const __m128i b0_hi = _mm256_extracti128_si256(b0, 1);
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 0), _mm_unpacklo_epi32(b0_lo, b0_hi));
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 16), _mm_unpackhi_epi32(b0_lo, b0_hi));
++
++        const __m128i b1_lo = _mm256_castsi256_si128(b1);
++        const __m128i b1_hi = _mm256_extracti128_si256(b1, 1);
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 32), _mm_unpacklo_epi32(b1_lo, b1_hi));
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 48), _mm_unpackhi_epi32(b1_lo, b1_hi));
++
++        const __m128i b2_lo = _mm256_castsi256_si128(b2);
++        const __m128i b2_hi = _mm256_extracti128_si256(b2, 1);
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 64), _mm_unpacklo_epi32(b2_lo, b2_hi));
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 80), _mm_unpackhi_epi32(b2_lo, b2_hi));
++    }
++
++    for (; c < in_hi; ++c) {
++        uint8_t* out = buf + static_cast<size_t>(c - in_lo) * 24;
++        const size_t off = static_cast<size_t>(c) * 3;
++        for (int r = 0; r < 8; ++r) {
++            const uint8_t* p = rows[r] + off;
++            out[r] = p[0];
++            out[8 + r] = p[1];
++            out[16 + r] = p[2];
++        }
++    }
++}
++
++void untranspose_8rows_rgb(const uint8_t* obuf, uint8_t* const drows[8], int rem, int x0, int x1, int ow) {
++    int x = x0;
++    const int x_simd_end = (rem == 8) ? (std::min)(x1 - 3, ow - 5) : x0;
++    const __m128i zero128 = _mm_setzero_si128();
++    for (; x < x_simd_end; x += 4) {
++        const uint8_t* o = obuf + static_cast<size_t>(x - x0) * 24;
++        const __m128i b01 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(o + 0));
++        const __m128i b23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(o + 16));
++        const __m128i b45 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(o + 32));
++        const __m128i b67 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(o + 48));
++        const __m128i b89 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(o + 64));
++        const __m128i bab = _mm_loadu_si128(reinterpret_cast<const __m128i*>(o + 80));
++
++        const __m128i p0 = _mm_unpacklo_epi8(b01, _mm_srli_si128(b01, 8));
++        const __m128i p1 = _mm_unpacklo_epi8(b23, _mm_srli_si128(b23, 8));
++        const __m128i p2 = _mm_unpacklo_epi8(b45, _mm_srli_si128(b45, 8));
++        const __m128i p3 = _mm_unpacklo_epi8(b67, _mm_srli_si128(b67, 8));
++        const __m128i p4 = _mm_unpacklo_epi8(b89, _mm_srli_si128(b89, 8));
++        const __m128i p5 = _mm_unpacklo_epi8(bab, _mm_srli_si128(bab, 8));
++
++        const __m128i q0_lo = _mm_unpacklo_epi16(p0, p1);
++        const __m128i q0_hi = _mm_unpackhi_epi16(p0, p1);
++        const __m128i q1_lo = _mm_unpacklo_epi16(p2, p3);
++        const __m128i q1_hi = _mm_unpackhi_epi16(p2, p3);
++        const __m128i q2_lo = _mm_unpacklo_epi16(p4, p5);
++        const __m128i q2_hi = _mm_unpackhi_epi16(p4, p5);
++
++        const __m128i r01_0 = _mm_unpacklo_epi32(q0_lo, q1_lo);
++        const __m128i r23_0 = _mm_unpackhi_epi32(q0_lo, q1_lo);
++        const __m128i r45_0 = _mm_unpacklo_epi32(q0_hi, q1_hi);
++        const __m128i r67_0 = _mm_unpackhi_epi32(q0_hi, q1_hi);
++
++        const __m128i r01_1 = _mm_unpacklo_epi32(q2_lo, zero128);
++        const __m128i r23_1 = _mm_unpackhi_epi32(q2_lo, zero128);
++        const __m128i r45_1 = _mm_unpacklo_epi32(q2_hi, zero128);
++        const __m128i r67_1 = _mm_unpackhi_epi32(q2_hi, zero128);
++
++        const size_t x3 = static_cast<size_t>(x) * 3;
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(drows[0] + x3), _mm_unpacklo_epi64(r01_0, r01_1));
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(drows[1] + x3), _mm_unpackhi_epi64(r01_0, r01_1));
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(drows[2] + x3), _mm_unpacklo_epi64(r23_0, r23_1));
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(drows[3] + x3), _mm_unpackhi_epi64(r23_0, r23_1));
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(drows[4] + x3), _mm_unpacklo_epi64(r45_0, r45_1));
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(drows[5] + x3), _mm_unpackhi_epi64(r45_0, r45_1));
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(drows[6] + x3), _mm_unpacklo_epi64(r67_0, r67_1));
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(drows[7] + x3), _mm_unpackhi_epi64(r67_0, r67_1));
++    }
++
++    for (; x < x1; ++x) {
++        const uint8_t* o = obuf + static_cast<size_t>(x - x0) * 24;
++        const size_t x3 = static_cast<size_t>(x) * 3;
++        for (int r = 0; r < rem; ++r) {
++            drows[r][x3] = o[r];
++            drows[r][x3 + 1] = o[8 + r];
++            drows[r][x3 + 2] = o[16 + r];
++        }
++    }
++}
++
++inline void pack32_store(uint8_t* out, __m256i a0, __m256i a1, __m256i a2, __m256i a3, __m256i vperm) {
++    const __m256i s0 = _mm256_srai_epi32(a0, kPrecisionBits);
++    const __m256i s1 = _mm256_srai_epi32(a1, kPrecisionBits);
++    const __m256i s2 = _mm256_srai_epi32(a2, kPrecisionBits);
++    const __m256i s3 = _mm256_srai_epi32(a3, kPrecisionBits);
++    const __m256i p01 = _mm256_packs_epi32(s0, s1);
++    const __m256i p23 = _mm256_packs_epi32(s2, s3);
++    const __m256i u = _mm256_packus_epi16(p01, p23);
++    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out), _mm256_permutevar8x32_epi32(u, vperm));
++}
++
++inline void resample_y_row(const uint8_t* base0, int n0, const int32_t* k, uint8_t* dst_row, size_t row,
++                           __m256i vround, __m256i vperm) {
++    size_t j = 0;
++    for (; j + 64 <= row; j += 64) {
++        __m256i a0 = vround, a1 = vround, a2 = vround, a3 = vround;
++        __m256i a4 = vround, a5 = vround, a6 = vround, a7 = vround;
++        const uint8_t* s = base0 + j;
++        for (int i = 0; i < n0; ++i, s += row) {
++            const __m256i vk = _mm256_set1_epi32(k[i]);
++            a0 = _mm256_add_epi32(a0, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 0))), vk));
++            a1 = _mm256_add_epi32(a1, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 8))), vk));
++            a2 = _mm256_add_epi32(a2, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 16))), vk));
++            a3 = _mm256_add_epi32(a3, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 24))), vk));
++            a4 = _mm256_add_epi32(a4, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 32))), vk));
++            a5 = _mm256_add_epi32(a5, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 40))), vk));
++            a6 = _mm256_add_epi32(a6, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 48))), vk));
++            a7 = _mm256_add_epi32(a7, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 56))), vk));
++        }
++        pack32_store(dst_row + j, a0, a1, a2, a3, vperm);
++        pack32_store(dst_row + j + 32, a4, a5, a6, a7, vperm);
++    }
++
++    if (j + 32 <= row) {
++        __m256i a0 = vround, a1 = vround, a2 = vround, a3 = vround;
++        const uint8_t* s = base0 + j;
++        for (int i = 0; i < n0; ++i, s += row) {
++            const __m256i vk = _mm256_set1_epi32(k[i]);
++            a0 = _mm256_add_epi32(a0, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 0))), vk));
++            a1 = _mm256_add_epi32(a1, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 8))), vk));
++            a2 = _mm256_add_epi32(a2, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 16))), vk));
++            a3 = _mm256_add_epi32(a3, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 24))), vk));
++        }
++        pack32_store(dst_row + j, a0, a1, a2, a3, vperm);
++        j += 32;
++    }
++
++    if (j + 16 <= row) {
++        __m256i a0 = vround, a1 = vround;
++        const uint8_t* s = base0 + j;
++        for (int i = 0; i < n0; ++i, s += row) {
++            const __m256i vk = _mm256_set1_epi32(k[i]);
++            a0 = _mm256_add_epi32(a0, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 0))), vk));
++            a1 = _mm256_add_epi32(a1, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 8))), vk));
++        }
++        const __m256i s0 = _mm256_srai_epi32(a0, kPrecisionBits);
++        const __m256i s1 = _mm256_srai_epi32(a1, kPrecisionBits);
++        const __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(s0, s1), 0xD8);
++        const __m128i u16 = _mm_packus_epi16(_mm256_castsi256_si128(p01), _mm256_extracti128_si256(p01, 1));
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_row + j), u16);
++        j += 16;
++    }
++
++    if (j + 8 <= row) {
++        __m256i a0 = vround;
++        const uint8_t* s = base0 + j;
++        for (int i = 0; i < n0; ++i, s += row) {
++            const __m256i vk = _mm256_set1_epi32(k[i]);
++            a0 = _mm256_add_epi32(a0, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s))), vk));
++        }
++        const __m256i s0 = _mm256_srai_epi32(a0, kPrecisionBits);
++        const __m128i p0 = _mm_packs_epi32(_mm256_castsi256_si128(s0), _mm256_extracti128_si256(s0, 1));
++        const __m128i u8 = _mm_packus_epi16(p0, p0);
++        _mm_storel_epi64(reinterpret_cast<__m128i*>(dst_row + j), u8);
++        j += 8;
++    }
++
++    for (; j < row; ++j) {
++        int32_t acc = 1 << (kPrecisionBits - 1);
++        const uint8_t* s = base0 + j;
++        for (int i = 0; i < n0; ++i, s += row) acc += static_cast<int32_t>(*s) * k[i];
++        dst_row[j] = clip8_scalar(acc >> kPrecisionBits);
++    }
++}
++
++}  // namespace
++
++void pass_x_avx2(const uint8_t* src, int w, int h, uint8_t* dst, int out_w, const ResizeTaps& t) {
++    if (w <= 0 || h <= 0 || out_w <= 0) return;
++
++    const size_t src_stride = static_cast<size_t>(w) * 3;
++    const size_t dst_stride = static_cast<size_t>(out_w) * 3;
++    const int* starts = t.first.data();
++    const int* counts = t.count.data();
++    const int32_t* weights = t.w.data();
++    const size_t ksize = static_cast<size_t>(t.stride);
++
++    constexpr int kInTile = 512;
++    constexpr int kOutTile = 256;
++    alignas(32) uint8_t stack_buf[kInTile * 24];
++    alignas(32) uint8_t obuf[kOutTile * 24];
++    std::vector<uint8_t> heap_buf;
++
++    const __m256i vround = _mm256_set1_epi32(1 << (kPrecisionBits - 1));
++
++    for (int y = 0; y < h; y += 8) {
++        const int rem = (std::min)(8, h - y);
++        const uint8_t* rows[8];
++        uint8_t* drows[8];
++        rows[0] = src + static_cast<size_t>(y) * src_stride;
++        drows[0] = dst + static_cast<size_t>(y) * dst_stride;
++        for (int r = 1; r < 8; ++r) {
++            rows[r] = (r < rem) ? rows[r - 1] + src_stride : rows[r - 1];
++            drows[r] = (r < rem) ? drows[r - 1] + dst_stride : drows[r - 1];
++        }
++
++        int x0 = 0;
++        while (x0 < out_w) {
++            const int in_lo = starts[x0];
++            int in_hi = starts[x0] + counts[x0];
++            int x1 = x0 + 1;
++            while (x1 < out_w && (x1 - x0) < kOutTile) {
++                const int s = starts[x1];
++                const int e = s + counts[x1];
++                if (s < in_lo || (std::max)(in_hi, e) - in_lo > kInTile) break;
++                if (e > in_hi) in_hi = e;
++                ++x1;
++            }
++
++            const int span = in_hi - in_lo;
++            uint8_t* buf = stack_buf;
++            if (span > kInTile) {
++                heap_buf.resize(static_cast<size_t>(span) * 24);
++                buf = heap_buf.data();
++            }
++            if (span > 0) transpose_8rows_rgb(rows, w, in_lo, in_hi, buf);
++
++            for (int x = x0; x < x1; ++x) {
++                const int cnt = counts[x];
++                const int32_t* k = weights + static_cast<size_t>(x) * ksize;
++                const uint8_t* col = buf + static_cast<size_t>(starts[x] - in_lo) * 24;
++
++                __m256i accR = vround;
++                __m256i accG = vround;
++                __m256i accB = vround;
++
++                int i = 0;
++                for (; i + 2 <= cnt; i += 2, col += 48) {
++                    const __m256i vk0 = _mm256_set1_epi32(k[i]);
++                    accR = _mm256_add_epi32(accR, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(col + 0))), vk0));
++                    accG = _mm256_add_epi32(accG, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(col + 8))), vk0));
++                    accB = _mm256_add_epi32(accB, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(col + 16))), vk0));
++
++                    const __m256i vk1 = _mm256_set1_epi32(k[i + 1]);
++                    accR = _mm256_add_epi32(accR, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(col + 24))), vk1));
++                    accG = _mm256_add_epi32(accG, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(col + 32))), vk1));
++                    accB = _mm256_add_epi32(accB, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(col + 40))), vk1));
++                }
++                if (i < cnt) {
++                    const __m256i vk0 = _mm256_set1_epi32(k[i]);
++                    accR = _mm256_add_epi32(accR, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(col + 0))), vk0));
++                    accG = _mm256_add_epi32(accG, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(col + 8))), vk0));
++                    accB = _mm256_add_epi32(accB, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(col + 16))), vk0));
++                }
++
++                const __m256i sR = _mm256_srai_epi32(accR, kPrecisionBits);
++                const __m256i sG = _mm256_srai_epi32(accG, kPrecisionBits);
++                const __m256i sB = _mm256_srai_epi32(accB, kPrecisionBits);
++                const __m128i r16 = _mm_packs_epi32(_mm256_castsi256_si128(sR), _mm256_extracti128_si256(sR, 1));
++                const __m128i g16 = _mm_packs_epi32(_mm256_castsi256_si128(sG), _mm256_extracti128_si256(sG, 1));
++                const __m128i b16 = _mm_packs_epi32(_mm256_castsi256_si128(sB), _mm256_extracti128_si256(sB, 1));
++
++                uint8_t* o = obuf + static_cast<size_t>(x - x0) * 24;
++                _mm_storeu_si128(reinterpret_cast<__m128i*>(o + 0), _mm_packus_epi16(r16, g16));
++                _mm_storel_epi64(reinterpret_cast<__m128i*>(o + 16), _mm_packus_epi16(b16, b16));
++            }
++
++            untranspose_8rows_rgb(obuf, drows, rem, x0, x1, out_w);
++            x0 = x1;
++        }
++    }
++}
++
++void pass_y_avx2(const uint8_t* src, int w, int out_h, uint8_t* dst, const ResizeTaps& t) {
++    if (w <= 0 || out_h <= 0) return;
++
++    const size_t row = static_cast<size_t>(w) * 3;
++    const __m256i vround = _mm256_set1_epi32(1 << (kPrecisionBits - 1));
++    const __m256i vperm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
++
++    const int* starts = t.first.data();
++    const int* counts = t.count.data();
++    const int32_t* weights = t.w.data();
++    const size_t ksize = static_cast<size_t>(t.stride);
++
++    for (int y = 0; y < out_h; ++y) {
++        resample_y_row(src + static_cast<size_t>(starts[y]) * row, counts[y],
++                       weights + static_cast<size_t>(y) * ksize,
++                       dst + static_cast<size_t>(y) * row,
++                       row, vround, vperm);
++    }
++}
++
++}  // namespace strata_vit::detail
++#endif
+diff --git a/terminal/tools/vision/own/image_resize_internal.h b/terminal/tools/vision/own/image_resize_internal.h
+new file mode 100644
+index 0000000..f0de50b
+--- /dev/null
++++ b/terminal/tools/vision/own/image_resize_internal.h
+@@ -0,0 +1,22 @@
++#pragma once
++
++#include <cstdint>
++#include <vector>
++
++namespace strata_vit::detail {
++
++constexpr int kPrecisionBits = 32 - 8 - 2;  // 22 fixed-point fraction bits
++
++struct ResizeTaps {
++    int stride = 0;
++    std::vector<int> first;
++    std::vector<int> count;
++    std::vector<int32_t> w;
++};
++
++#if defined(__x86_64__) || defined(_M_X64)
++void pass_x_avx2(const uint8_t* src, int w, int h, uint8_t* dst, int out_w, const ResizeTaps& t);
++void pass_y_avx2(const uint8_t* src, int w, int out_h, uint8_t* dst, const ResizeTaps& t);
++#endif
++
++}  // namespace strata_vit::detail

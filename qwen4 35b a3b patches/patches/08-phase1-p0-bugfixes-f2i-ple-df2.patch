@@ -1,0 +1,1297 @@
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index f06c236..05e3840 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -503,6 +503,10 @@ if(STRATA_BUILD_TESTS)
+   add_executable(qsa_batch_check_test tests/prefill/qsa_batch_check_test.cpp)
+   target_include_directories(qsa_batch_check_test PRIVATE include)
+   add_test(NAME qsa_batch_check_test COMMAND qsa_batch_check_test)
++  # Unfused prompt query/gate rows, including a padded output projection (host arithmetic, no GPU).
++  add_executable(qsa_query_rows_test tests/prefill/qsa_query_rows_test.cpp)
++  target_include_directories(qsa_query_rows_test PRIVATE include)
++  add_test(NAME qsa_query_rows_test COMMAND qsa_query_rows_test)
+ 
+   # #5715: strata-q36's one-session context check (the reporter's 12 GB card from its log): header-only, no GPU
+   add_executable(q36_context_fit_test tests/program/q36_context_fit_test.cpp)
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index 952f50b..606d35e 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -437,6 +437,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     target_link_libraries(pending_cuda_error_test PRIVATE strata_engine)
+     add_test(NAME pending_cuda_error_test COMMAND pending_cuda_error_test)
+     set_tests_properties(pending_cuda_error_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
++    # Dflash2Drafter::copy_state_from() and reset() clear stale deferred-row spans
++    add_executable(dflash2_clear_deferred_test tests/core/dflash2_clear_deferred_test.cpp)
++    target_link_libraries(dflash2_clear_deferred_test PRIVATE strata_engine)
++    add_test(NAME dflash2_clear_deferred_test COMMAND dflash2_clear_deferred_test)
++    set_tests_properties(dflash2_clear_deferred_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+     # STRATA_MMQ_DIRECT: slot_guard / slot_room / slot_tail on the uniform and the sized cache, and the default
+     # (no guard) sized layout unchanged
+     add_executable(expert_cache_slot_guard_test tests/core/expert_cache_slot_guard_test.cpp)
+diff --git a/engine/include/strata/core/emulate.hpp b/engine/include/strata/core/emulate.hpp
+index 42a26d6..817d4ba 100644
+--- a/engine/include/strata/core/emulate.hpp
++++ b/engine/include/strata/core/emulate.hpp
+@@ -60,7 +60,7 @@ inline int emulated_cc() {
+     static const int cc = [] {
+         const char* e = std::getenv("STRATA_EMULATE_CC");
+         const int v = e ? std::atoi(e) : 0;
+-        return v >= 75 && v < 120 ? v : 0;
++        return v == 60 || v == 61 || v == 70 || (v >= 75 && v < 120) || v == 121 ? v : 0;
+     }();
+     return cc;
+ }
+@@ -85,6 +85,9 @@ inline int cc_minor_of(int real_minor) {
+ inline int smem_optin_of(int real) {
+     switch (emulated_cc()) {
+         case 0: return real;
++        case 60:
++        case 61: return 49152;
++        case 70: return 98304;
+         case 75: return 65536;
+         case 80: return 166912;
+         default: return real < 101376 ? real : 101376;
+diff --git a/engine/include/strata/kernels/fused_gr.hpp b/engine/include/strata/kernels/fused_gr.hpp
+index fb32021..caae71f 100644
+--- a/engine/include/strata/kernels/fused_gr.hpp
++++ b/engine/include/strata/kernels/fused_gr.hpp
+@@ -36,7 +36,7 @@ struct FusedGrArgs {
+     float eps = 1e-6f;
+     float* lo = nullptr;               ///< workspace, hc_lr floats
+     float* rs = nullptr;               ///< workspace, hc floats
+-    float* inject_out = nullptr;       ///< hc floats (when w_inject)
++    float* inject_out = nullptr;       ///< hc floats (when w_inject or q8_inject)
+     float* mixed = nullptr;            ///< n_embd
+     /// S23 experiment (STRATA_HC_Q8=1): the GGUF's Q8_0 projections (null: the BF16 ones above); fused_gr_read_multi
+     /// only
+diff --git a/engine/include/strata/prefill/kernels.hpp b/engine/include/strata/prefill/kernels.hpp
+index c47cb27..7dc9c90 100644
+--- a/engine/include/strata/prefill/kernels.hpp
++++ b/engine/include/strata/prefill/kernels.hpp
+@@ -159,9 +159,9 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
+ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
+                    int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
+                    void* stream);
+-/// q_full [T, 24, 512] (q | gate per head) -> q [T, 24, 256]
++/// q_full [T, n_head, 2 * head_dim] (q | gate per head) -> q [T, n_head, head_dim]
+ void split_q(const float* q_full, float* q, int64_t T, void* stream);
+-/// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits: the o-projection is quantized)
++/// out16[t, h, d] = fp16(attn[t, h, d] * sigmoid(q_full[t, h, head_dim + d])). ld16 = 0 selects packed rows.
+ void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16 = 0);
+ 
+ /// K and V of T consecutive cells (positions pos0..pos0+T-1; K normed and rotated) into the paged pools: FP16
+diff --git a/engine/include/strata/prefill/qsa_query_rows.hpp b/engine/include/strata/prefill/qsa_query_rows.hpp
+new file mode 100644
+index 0000000..33b3463
+--- /dev/null
++++ b/engine/include/strata/prefill/qsa_query_rows.hpp
+@@ -0,0 +1,35 @@
++#pragma once
++
++#include "strata/core/geometry.hpp"
++
++#if defined(__CUDACC__) || defined(__HIPCC__)
++#define STRATA_QSA_ROWS_HD __host__ __device__
++#else
++#define STRATA_QSA_ROWS_HD
++#endif
++
++namespace strata::prefill {
++
++// i indexes packed [token, query head, lane]. Each projected head stores Q followed by its gate.
++template<int64_t Heads, int64_t HeadDim>
++struct QsaQueryRows {
++    static constexpr int64_t width = Heads * HeadDim;
++    static constexpr int64_t head_dim = HeadDim;
++    static constexpr int64_t elements(int64_t tokens) { return tokens * width; }
++
++    STRATA_QSA_ROWS_HD static constexpr int64_t query_offset(int64_t i) {
++        return (i / HeadDim) * (2 * HeadDim) + i % HeadDim;
++    }
++
++    STRATA_QSA_ROWS_HD static constexpr int64_t output_offset(int64_t i, int64_t stride) {
++        return (i / width) * stride + i % width;
++    }
++
++    static constexpr int64_t output_stride(int64_t ld16) { return ld16 > 0 ? ld16 : width; }
++};
++
++using CompiledQsaQueryRows = QsaQueryRows<core::kCompiledGeometry.n_head, core::kCompiledGeometry.head_dim>;
++
++}  // namespace strata::prefill
++
++#undef STRATA_QSA_ROWS_HD
+diff --git a/engine/src/core/dflash2.cpp b/engine/src/core/dflash2.cpp
+index 895dd22..d504d3d 100644
+--- a/engine/src/core/dflash2.cpp
++++ b/engine/src/core/dflash2.cpp
+@@ -781,6 +781,7 @@ bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
+             cudaMemcpyAsync(vring_[l], src.vring_[l], ring_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) { err = "dflash2: ring copy"; return false; }
+     if (cudaMemcpyAsync(tag_, src.tag_, (size_t) kRing * 8, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) { err = "dflash2: tag copy"; return false; }
+     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2: state copy: ") + cudaGetErrorString(cudaGetLastError()); return false; }
++    clear_deferred();
+     copy_log_state_from(src);   // history, the log (shared copy-on-write), the tag shadow, the epoch, ring_hi_ and have_ctx_
+     return true;
+ }
+@@ -927,6 +928,7 @@ void Dflash2Drafter::init_ring_log() {
+ }
+ 
+ void Dflash2Drafter::reset() {
++    clear_deferred();
+     have_ctx_ = 0;
+     cur_ = Lineage{};
+     stash_.clear();
+diff --git a/engine/src/kernels/cuda/dense_i8_tc.cu b/engine/src/kernels/cuda/dense_i8_tc.cu
+index 7a96e53..8d63595 100644
+--- a/engine/src/kernels/cuda/dense_i8_tc.cu
++++ b/engine/src/kernels/cuda/dense_i8_tc.cu
+@@ -12,6 +12,7 @@
+ //     64-row x 64-token INT8 Tensor Core tiles reading quantized GGUF weight blocks directly (no global FP16 weight
+ //     dequantization round-trip).
+ #include "strata/kernels/dense_i8_tc.hpp"
++#include "strata/core/emulate.hpp"
+ 
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+@@ -1692,7 +1693,7 @@ int current_cc() {
+         (void) cudaGetLastError();
+         return 0;
+     }
+-    return mj * 10 + mn;
++    return strata::cc_of(mj, mn);
+ #endif
+ }
+ 
+diff --git a/engine/src/kernels/cuda/fused_gr.cu b/engine/src/kernels/cuda/fused_gr.cu
+index d52f6b3..393667e 100644
+--- a/engine/src/kernels/cuda/fused_gr.cu
++++ b/engine/src/kernels/cuda/fused_gr.cu
+@@ -10,6 +10,7 @@
+ #include "strata/core/bw_dense_defaults.hpp"
+ #include "strata/kernels/fused_gr.hpp"
+ #include "strata/kernels/bf16_bits.hpp"
++#include "strata/kernels/f16_bits.hpp"
+ #include "strata/kernels/verify_kernels.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+ #include "s26_tsum.cuh"
+@@ -2315,7 +2316,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_kernel(GrMulti m, const floa
+     __syncthreads();
+     for (int i = t; i < T * PR; i += THREADS) {
+         const int k = i / PR, r = i - k * PR;
+-        if (r >= LR && (blockIdx.x != 0 || m.a[k].w_inject == nullptr)) continue;
++        if (r >= LR && (blockIdx.x != 0 || (m.a[k].w_inject == nullptr && m.a[k].q8_inject == nullptr))) continue;
+         float sum = 0.0f;
+ #pragma unroll
+         for (int c = 0; c < HC; ++c) {
+@@ -2454,7 +2455,7 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
+     __syncthreads();
+     for (int i = t; i < T * PR; i += Q32_THREADS) {
+         const int k = i / PR, r = i - k * PR;
+-        if (r >= LR && (blockIdx.x != 0 || m.a[k].w_inject == nullptr)) continue;
++        if (r >= LR && (blockIdx.x != 0 || (m.a[k].w_inject == nullptr && m.a[k].q8_inject == nullptr))) continue;
+         float sum = 0.0f;
+ #pragma unroll
+         for (int c = 0; c < HC; ++c) {
+@@ -2821,7 +2822,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const
+     __syncthreads();
+     for (int i = t; i < T * PR; i += THREADS) {
+         const int k = i / PR, r = i - k * PR;
+-        if (r >= LR && (blockIdx.x != 0 || m.a[k].w_inject == nullptr)) continue;
++        if (r >= LR && (blockIdx.x != 0 || (m.a[k].w_inject == nullptr && m.a[k].q8_inject == nullptr))) continue;
+         float sum = 0.0f;
+ #pragma unroll
+         for (int c = 0; c < HC; ++c) {
+@@ -2916,7 +2917,7 @@ __global__ void __launch_bounds__(THREADS) gr_mid_q8_kernel(GrMulti m, const flo
+     }
+     __syncthreads();
+     for (int r = t; r < PR; r += THREADS) {
+-        if (r >= LR && m.a[k].w_inject == nullptr) continue;
++        if (r >= LR && m.a[k].w_inject == nullptr && m.a[k].q8_inject == nullptr) continue;
+         float sum = 0.0f;
+ #pragma unroll
+         for (int c = 0; c < HC; ++c) {
+@@ -3477,7 +3478,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_bf16tc_kernel(GrMulti m, con
+     __syncthreads();
+     for (int i = t; i < T * PR; i += THREADS) {
+         const int k = i / PR, r = i - k * PR;
+-        if (r >= LR && (blockIdx.x != 0 || m.a[k].w_inject == nullptr)) continue;
++        if (r >= LR && (blockIdx.x != 0 || (m.a[k].w_inject == nullptr && m.a[k].q8_inject == nullptr))) continue;
+         float sum = 0.0f;
+ #pragma unroll
+         for (int c = 0; c < HC; ++c) {
+@@ -4152,7 +4153,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up_q8_sm60_kernel(GrMulti m, co
+     __syncthreads();
+     for (int i = t; i < T * PR; i += THREADS) {
+         const int k = i / PR, r = i - k * PR;
+-        if (r >= LR && (blockIdx.x != 0 || m.a[k].w_inject == nullptr)) continue;
++        if (r >= LR && (blockIdx.x != 0 || (m.a[k].w_inject == nullptr && m.a[k].q8_inject == nullptr))) continue;
+         float sum = 0.0f;
+ #pragma unroll
+         for (int c = 0; c < HC; ++c) {
+@@ -4254,7 +4255,7 @@ __global__ void __launch_bounds__(384) gr_lo_q8_sm60_kernel(GrMulti m, const flo
+     }
+     __syncthreads();
+     if (r >= PR) return;
+-    if (r >= LR && m.a[k].w_inject == nullptr) return;
++    if (r >= LR && m.a[k].w_inject == nullptr && m.a[k].q8_inject == nullptr) return;
+     float sum = 0.0f;
+ #pragma unroll
+     for (int c = 0; c < HC; ++c) {
+@@ -5469,7 +5470,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
+     for (int t = 0; t < n_tok; ++t) {
+         m.a[t] = a[t];
+         const FusedGrArgs& x = a[t];
+-        if (!x.R || !x.w_norm || !((x.w_down && x.w_up) || (x.q8_down && x.q8_up)) || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||
++        if (!x.R || !x.w_norm || !((x.w_down && x.w_up) || (x.q8_down && x.q8_up)) || !x.lo || !x.rs || !x.mixed || ((x.w_inject || x.q8_inject) && !x.inject_out) ||
+             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
+             x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || x.q8_down != a[0].q8_down ||
+             x.q8_up != a[0].q8_up || x.q8_inject != a[0].q8_inject) {
+@@ -5705,7 +5706,8 @@ __global__ void __launch_bounds__(256) gr_quantize_q8_0_kernel(const uint16_t* _
+     const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+     uint8_t* o = out + b * 34;
+     if (lane == 0) {
+-        const unsigned short h = __half_as_ushort(__float2half_rn(d));
++        // Avoid nvcc/ptxas lowering __half_as_ushort(__float2half_rn(d)) + u8 byte store to F2I.U8.F16.TRUNC (see f16_bits.hpp).
++        const uint16_t h = strata::kernels::f16_from_f32(d);
+         o[0] = (uint8_t) (h & 255u);
+         o[1] = (uint8_t) (h >> 8);
+     }
+diff --git a/engine/src/kernels/cuda/s2_expert_grouped.cu b/engine/src/kernels/cuda/s2_expert_grouped.cu
+index e54c85e..5fbb96e 100644
+--- a/engine/src/kernels/cuda/s2_expert_grouped.cu
++++ b/engine/src/kernels/cuda/s2_expert_grouped.cu
+@@ -499,7 +499,8 @@ __global__ void cpu_order_quantize_kernel(const float* x, uint8_t* blocks, float
+     const float s = amax > 0.0f ? __fdiv_rn(amax, 127.0f) : 0.0f;
+     const float inv = s > 0.0f ? __fdiv_rn(1.0f, s) : 0.0f;
+     scales[c] = s;
+-    const uint16_t bits = __half_as_ushort(__float2half_rn(s));
++    // Avoid nvcc/ptxas lowering __half_as_ushort(__float2half_rn(s)) + u8 byte store to F2I.U8.F16.TRUNC (see f16_bits.hpp).
++    const uint16_t bits = strata::kernels::f16_from_f32(s);
+     out[0] = (uint8_t) bits;
+     out[1] = (uint8_t) (bits >> 8);
+     int sum = 0;
+diff --git a/engine/src/kernels/gr_parity.cpp b/engine/src/kernels/gr_parity.cpp
+index 2ab665b..91e3377 100644
+--- a/engine/src/kernels/gr_parity.cpp
++++ b/engine/src/kernels/gr_parity.cpp
+@@ -19,6 +19,7 @@
+ //      rounding from reduction order, and graph replay must preserve the precision chosen at capture.
+ //   6. `gr_write`'s `2*sigmoid`, which centres the gate on 1 so a ZERO injection is a plain residual add.
+ //      Asserted as a property, not as a value, because that is what the source comment claims.
++#include "strata/core/geometry.hpp"
+ #include "strata/kernels/gr.hpp"
+ #include "strata/kernels/fused_gr.hpp"
+ #include "strata/kernels/native_mmvq.hpp"
+@@ -278,7 +279,8 @@ int scalar_activation_contract() {
+ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const uint16_t* d_up,
+                            const uint16_t* d_inject, float eps) {
+     using namespace strata::kernels;
+-    constexpr int N = 2560, HC = 4, LR = 320, D = N * HC, T = kFusedGrMaxT;
++    constexpr int N = (int) strata::core::kCompiledGeometry.n_embd, HC = (int) strata::core::kCompiledGeometry.hc,
++                  LR = (int) strata::core::kCompiledGeometry.hc_lr, D = N * HC, T = kFusedGrMaxT;
+     std::mt19937 rng(0x6f8a);
+     std::normal_distribution<float> normal(0.0f, 0.3f);
+     std::vector<float> r((size_t) T * D), bo((size_t) T * N), inj((size_t) T * HC);
+@@ -481,6 +483,8 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
+             else unsetenv("STRATA_TSUM");
+ #endif
+         };
++        std::vector<float> inj_bf16_rows;   // qinj 0 (w_inject, BF16 rows): the reference for the q8_inject rows
++        double inj_worst = 0.0;
+         for (int tt = 1; tt <= T && !q8_bad; ++tt) {
+             for (int qinj = 0; qinj < 2 && !q8_bad; ++qinj) {
+                 Snapshot snap_ts[2];
+@@ -517,8 +521,27 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
+                     std::memcmp(qimg_ts[0].data(), qimg_ts[1].data(), qimg_ts[0].size()) != 0) {
+                     ++q8_bad;
+                 }
++                // q8_inject with w_inject == nullptr must still write the inject rows: the 0x5a poison is a finite
++                // float, so only a comparison with the BF16 rows' result shows rows that were skipped
++                if (qinj == 0) {
++                    inj_bf16_rows = snap_ts[0].inject;
++                } else {
++                    double se = 0.0, sr = 0.0;
++                    for (int i = 0; i < tt * HC; ++i) {
++                        const double d = (double) snap_ts[0].inject[i] - (double) inj_bf16_rows[i];
++                        se += d * d;
++                        sr += (double) inj_bf16_rows[i] * (double) inj_bf16_rows[i];
++                    }
++                    const double rel = sr > 0.0 ? std::sqrt(se / sr) : std::sqrt(se);
++                    inj_worst = std::isfinite(rel) ? std::max(inj_worst, rel) : rel;
++                    if (!(se <= 4e-4 * sr)) {   // relative RMS above 2e-2 (Q8_0 rounding of the inject rows stays far below)
++                        std::printf("  Q8_0 q8_inject: T=%d inject rows off the BF16 rows' result (rel rms %.3e)\n", tt, rel);
++                        ++q8_bad;
++                    }
++                }
+             }
+         }
++        std::printf("  fused GR Q8_0 q8_inject rows vs the BF16 rows' result: worst rel rms %.3e (limit 2e-2)\n", inj_worst);
+         set_ts(prev_ts ? saved_ts.c_str() : nullptr);
+         cudaFree(d_qd); cudaFree(d_qu); cudaFree(d_qi);
+         std::printf("  fused GR Q8_0 multi (STRATA_HC_Q8 + q8_inject + STRATA_TSUM), T 1..8: %s\n", q8_bad ? "FAIL" : "pass");
+@@ -1020,7 +1043,8 @@ int main(int argc, char** argv) {
+     // ---- THE REAL DIMENSIONS. Exercise all activation/projection variants at n_embd=2560, hc=4, hc_lr=320.
+     // Workspace sizing and every full weight row must agree with the model geometry.
+     {
+-        const long long rn = 2560, rhc = 4, rlr = 320, rdim = rhc * rn;
++        const long long rn = strata::core::kCompiledGeometry.n_embd, rhc = strata::core::kCompiledGeometry.hc,
++                        rlr = strata::core::kCompiledGeometry.hc_lr, rdim = rhc * rn;
+         std::mt19937 rrng(99);
+         std::normal_distribution<float> rg(0.0f, 1.0f);
+         auto rbf16 = [&](size_t n, float sigma) {
+diff --git a/engine/src/kernels/ngram.cpp b/engine/src/kernels/ngram.cpp
+index 8a008d9..9ae1079 100644
+--- a/engine/src/kernels/ngram.cpp
++++ b/engine/src/kernels/ngram.cpp
+@@ -567,7 +567,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
+         return;
+     }
+ #if defined(_WIN32)
+-    if (impl_->data != nullptr && g_ple_prefetch) {
++    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
+         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
+         ULONG_PTR n = 0;
+         for (int h = 0; h < PLE_N_HEADS; ++h) {
+@@ -647,7 +647,7 @@ bool PleTable::issue(const uint32_t* rows16) {
+         return true;
+     }
+ #if defined(_WIN32)
+-    if (impl_->data != nullptr && g_ple_prefetch) {
++    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
+         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
+         ULONG_PTR n = 0;
+         for (int h = 0; h < PLE_N_HEADS; ++h) {
+@@ -741,7 +741,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
+     // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
+     constexpr size_t kWin = 4096;   // rows a window
+     auto hint = [&](size_t a, size_t b) {
+-        if (impl_->data == nullptr || !g_ple_prefetch) return;
++        if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked || impl_->faulted) return;
+ #if defined(_WIN32)
+         WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
+         ULONG_PTR k = 0;
+@@ -768,7 +768,14 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
+     const unsigned max_thr = std::thread::hardware_concurrency();
+     const unsigned n_thr = (impl_->data != nullptr && n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+     if (n_thr > 1u) {
++#if defined(_WIN32)
++        // On Windows discrete-GPU hosts (--ple-io ram), VirtualLock may hit working-set quota and fall back to
++        // touching all pages into RAM (impl_->faulted = true); keep the hint-free path in both cases.
+         const bool in_ram = impl_->locked || impl_->faulted;
++#else
++        // #7930: On Linux unified-memory hosts, an unlocked table may be evicted by the expert fill right after open.
++        const bool in_ram = impl_->locked;
++#endif
+         const uint8_t* data = impl_->data;
+         const uint64_t n_rows = impl_->n_rows;
+         const size_t rb = impl_->rb;
+@@ -830,6 +837,27 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
+         impl_->bytes_read += valid_rows.load(std::memory_order_relaxed) * (uint64_t) rb;
+         return true;
+     }
++    if (impl_->data != nullptr && (impl_->locked || impl_->faulted)) {
++        const uint8_t* data = impl_->data;
++        const uint64_t n_rows = impl_->n_rows;
++        const size_t rb = impl_->rb;
++        uint64_t valid_rows = 0;
++        for (size_t i = 0; i < n; ++i) {
++#if defined(__GNUC__) || defined(__clang__)
++            if (i + 4 < n && rows[i + 4] < n_rows)
++                __builtin_prefetch(data + (size_t) rows[i + 4] * rb, 0, 0);
++#endif
++            if (rows[i] >= n_rows) {
++                std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
++                continue;
++            }
++            impl_->decode(data + (size_t) rows[i] * rb, out + i * PLE_HEAD_DIM);
++            ++valid_rows;
++        }
++        strata::core::progress_beat();
++        impl_->bytes_read += valid_rows * (uint64_t) rb;
++        return true;
++    }
+     hint(0, std::min(n, kWin));
+     for (size_t w = 0; w < n; w += kWin) {
+         if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
+@@ -905,7 +933,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
+     // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
+     // so the only risk is that it does nothing.
+ #if defined(_WIN32)
+-    if (impl_->data != nullptr && g_ple_prefetch) {
++    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
+         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
+         ULONG_PTR n = 0;
+         for (int h = 0; h < PLE_N_HEADS; ++h) {
+diff --git a/engine/src/kernels/qsa_prompt_attn_parity.cpp b/engine/src/kernels/qsa_prompt_attn_parity.cpp
+index 0a7b8b0..da3e59a 100644
+--- a/engine/src/kernels/qsa_prompt_attn_parity.cpp
++++ b/engine/src/kernels/qsa_prompt_attn_parity.cpp
+@@ -13,6 +13,7 @@
+ #include "strata/kernels/qsa_decode_attn.hpp"
+ #include "strata/kernels/qsa_prompt_attn.hpp"
+ #include "strata/kernels/kv_q4.hpp"
++#include "strata/core/emulate.hpp"
+ 
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+@@ -46,9 +47,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
+         int dev = 0, major = 0;
+         ck(cudaGetDevice(&dev), "device");
+         ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
+-        if (major < 8) {
++        const int eff_major = strata::cc_major_of(major);
++        if (eff_major < 8) {
+             std::printf("SKIP q4_0 ctx %lld: the tensor-core kernel takes Q4_0 KV on sm_80+ only (this device: sm_%d)\n",
+-                        (long long) ctx, major);
++                        (long long) ctx, eff_major);
+             return 0;
+         }
+     }
+@@ -360,6 +362,17 @@ int main(int argc, char** argv) {
+         setenv("STRATA_HIP_WMMA", "1", 1);
+ #endif
+     }
++#else
++    {
++        int dev = 0, major = 0;
++        ck(cudaGetDevice(&dev), "device");
++        ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
++        const int eff_major = strata::cc_major_of(major);
++        if (eff_major < 7) {
++            std::printf("SKIP: qsa_prompt_attn requires sm_70+ Tensor Cores (this device: sm_%d)\n", eff_major);
++            return 77;
++        }
++    }
+ #endif
+     const int64_t ctx = argc > 1 ? std::atoll(argv[1]) : 32768;
+     const int64_t nq = argc > 2 ? std::atoll(argv[2]) : 2048;
+diff --git a/engine/src/ngram/ple_reader_test.cpp b/engine/src/ngram/ple_reader_test.cpp
+index d709e74..48731fe 100644
+--- a/engine/src/ngram/ple_reader_test.cpp
++++ b/engine/src/ngram/ple_reader_test.cpp
+@@ -548,7 +548,49 @@ void ple_files_are_told_from_model_shards(const std::string& dir) {
+     std::printf("ple_gguf_table_only: %zu files checked\n", cases.size());
+ }
+ 
++void ram_decode_batch_matches_mmap(const std::string& dir) {
++    const k::PleFormatInfo* fmt = nullptr;
++    for (int i = 0; i < k::ple_format_count(); ++i)
++        if (std::string(k::ple_formats()[i].name) == "IQ4_NL") fmt = &k::ple_formats()[i];
++    if (fmt == nullptr) { CHECK(false, "no IQ4_NL format"); return; }
++    const uint32_t rows = 1024;
++    const std::string path = write_format_table(dir, *fmt, rows);
++    if (path.empty()) { CHECK(false, "cannot write ram_decode_batch table"); return; }
++    k::PleTable mapped, ram;
++    std::string err;
++    k::PleIoOptions mio, rio;
++    mio.mode = k::PleIo::Mmap;
++    rio.mode = k::PleIo::Mmap;
++    rio.lock = true;
++    const bool ok_m = mapped.open(path, err, mio);
++    CHECK(ok_m, "mapped open: %s", err.c_str());
++    const bool ok_r = ram.open(path, err, rio);
++    CHECK(ok_r, "ram open: %s", err.c_str());
++    if (ok_m && ok_r) {
++        const size_t tok = (size_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM;
++        std::mt19937 rng(42);
++        for (size_t nt : {(size_t) 0, (size_t) 1, (size_t) 5, (size_t) 16}) {
++            std::vector<uint32_t> req(nt * k::PLE_N_HEADS);
++            for (size_t i = 0; i < req.size(); ++i)
++                req[i] = (i % 11 == 0) ? (rows + (uint32_t) (i % 5)) : (uint32_t) (rng() % rows);
++            std::vector<float> a(nt * tok, -1.0f), b(nt * tok, -2.0f);
++            CHECK(mapped.gather_batch(req.data(), nt, a.data(), err), "mapped gather_batch(%zu): %s", nt, err.c_str());
++            CHECK(ram.gather_batch(req.data(), nt, b.data(), err), "ram gather_batch(%zu): %s", nt, err.c_str());
++            CHECK(a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0,
++                  "ram gather_batch(%zu) differs from mmap", nt);
++            CHECK(ram.bytes_read() == mapped.bytes_read(),
++                  "ram bytes_read (%llu) != mapped (%llu) at nt=%zu",
++                  (unsigned long long) ram.bytes_read(), (unsigned long long) mapped.bytes_read(), nt);
++        }
++    }
++    ram.close();
++    mapped.close();
++    std::error_code rm_ec;
++    std::filesystem::remove(path, rm_ec);
++}
++
+ void all_formats_round_trip(const std::string& dir) {
++    ram_decode_batch_matches_mmap(dir);
+     ple_files_are_told_from_model_shards(dir);     // #6026: which --ple-gguf files stay out of the dense shard list
+     bf16_widening_is_exact();                      // BF16's own claim: a shift, exact for every pattern
+     bad_sizes_are_refused(dir);
+diff --git a/engine/src/prefill/gr_upmix_parity.cu b/engine/src/prefill/gr_upmix_parity.cu
+index c84887f..bd52e4c 100644
+--- a/engine/src/prefill/gr_upmix_parity.cu
++++ b/engine/src/prefill/gr_upmix_parity.cu
+@@ -1,3 +1,4 @@
++#include "strata/core/emulate.hpp"
+ // src/prefill/gr_upmix_parity.cu - the hyper-connection read's fused up projection + mix (gr_upmix, STRATA_HC_UPMIX=1)
+ // against the default pair (Gemm::bf16 - cuBLAS - writing `gated`, then gr_mix_r), on synthetic inputs of the model's
+ // shapes (N = 2560, 4 streams, K = 320).  Where cuBLAS's kernel sums K in the fused kernel's order the outputs are the
+@@ -259,6 +260,7 @@ int main(int argc, char** argv) {
+             return 77;
+         }
+ #else
++        major = strata::cc_major_of(major);
+         if (major < 8) { std::printf("gr_upmix_parity: sm_%d0, the fused read needs sm_80+: skipped\n", major); return 77; }
+ #endif
+     }
+diff --git a/engine/src/prefill/kernels.cu b/engine/src/prefill/kernels.cu
+index bbd02aa..5f43dd6 100644
+--- a/engine/src/prefill/kernels.cu
++++ b/engine/src/prefill/kernels.cu
+@@ -1,5 +1,6 @@
+ // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
+ #include "strata/prefill/kernels.hpp"
++#include "strata/prefill/qsa_query_rows.hpp"
+ #include "strata/prefill/gdn_chunk.hpp"
+ #include "strata/prefill/gdn_probe.hpp"
+ #include "strata/kernels/mrope.hpp"
+@@ -2579,18 +2580,17 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
+         o[tid] = sv[tid];
+     }
+ }
+-__global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
++__global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t n) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+-    if (i >= T * 24 * 256) return;
+-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
+-    q[i] = qf[t * 24 * 512 + h * 512 + d];
++    if (i >= n) return;
++    q[i] = qf[CompiledQsaQueryRows::query_offset(i)];
+ }
+ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
+-                                 int64_t T, int64_t ld16) {
++                                 int64_t n, int64_t ld16) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+-    if (i >= T * 24 * 256) return;
+-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
+-    o16[t * ld16 + h * 256 + d] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * 24 * 512 + h * 512 + 256 + d]))));
++    if (i >= n) return;
++    const float gate = qf[CompiledQsaQueryRows::query_offset(i) + CompiledQsaQueryRows::head_dim];
++    o16[CompiledQsaQueryRows::output_offset(i, ld16)] = hf(a[i] * (1.0f / (1.0f + expf(-gate))));
+ }
+ 
+ // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
+@@ -3587,12 +3587,14 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
+     check("rms_rope_rows");
+ }
+ void split_q(const float* q_full, float* q, int64_t T, void* stream) {
+-    split_q_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
++    const int64_t n = CompiledQsaQueryRows::elements(T);
++    split_q_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(q_full, q, n);
+     check("split_q");
+ }
+ void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16) {
+-    gate_attn_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T,
+-                                                                                ld16 > 0 ? ld16 : 24 * 256);
++    const int64_t n = CompiledQsaQueryRows::elements(T);
++    gate_attn_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, n,
++                                                                      CompiledQsaQueryRows::output_stride(ld16));
+     check("gate_attn");
+ }
+ 
+diff --git a/engine/src/prefill/qsa_nr_parity.cu b/engine/src/prefill/qsa_nr_parity.cu
+index 3bfeb22..fe43776 100644
+--- a/engine/src/prefill/qsa_nr_parity.cu
++++ b/engine/src/prefill/qsa_nr_parity.cu
+@@ -8,6 +8,7 @@
+ //   qsa_nr_parity           the checks;   qsa_nr_parity --bench   and the timings at T = 2048 / 8191
+ #include "strata/kernels/rope_scaling.hpp"
+ #include "strata/prefill/kernels.hpp"
++#include "strata/core/geometry.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -66,9 +67,11 @@ int main(int argc, char** argv) {
+     }
+     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
+     const strata::kernels::RopeScaling& rs = strata::kernels::rope_scaling();
++    constexpr int64_t heads = strata::core::kCompiledGeometry.n_head;
++    constexpr int64_t width = heads * strata::core::kCompiledGeometry.head_dim;
+     const int64_t TMAX = 8191;
+     std::mt19937 rng(12345);
+-    std::vector<float> hqf((size_t) TMAX * 24 * 512), hk((size_t) TMAX * 512), hqi((size_t) TMAX * 512), wq(256), wk(256), wi(128);
++    std::vector<float> hqf((size_t) TMAX * (2 * width)), hk((size_t) TMAX * 512), hqi((size_t) TMAX * 512), wq(256), wk(256), wi(128);
+     fill(hqf, rng, 2.0f);
+     fill(hk, rng, 3.0f);
+     fill(hqi, rng, 1.5f);
+@@ -76,9 +79,9 @@ int main(int argc, char** argv) {
+     for (float& x : wk) x = 0.5f + std::abs(std::normal_distribution<float>(0.0f, 1.0f)(rng));
+     for (float& x : wi) x = 0.5f + std::abs(std::normal_distribution<float>(0.0f, 1.0f)(rng));
+     // a few rows with large and tiny magnitudes, and an all-zero row (rsqrt(eps))
+-    for (int d = 0; d < 256; ++d) { hqf[(size_t) 3 * 24 * 512 + 512 * 5 + d] = 0.0f; hqf[(size_t) 4 * 24 * 512 + d] *= 1e4f; hk[(size_t) 7 * 512 + d] *= 1e-6f; }
++    for (int d = 0; d < 256; ++d) { hqf[(size_t) 3 * (2 * width) + 512 * 5 + d] = 0.0f; hqf[(size_t) 4 * (2 * width) + d] *= 1e4f; hk[(size_t) 7 * 512 + d] *= 1e-6f; }
+     float *dqf = dalloc<float>(hqf.size()), *dk0 = dalloc<float>(hk.size()), *dk1 = dalloc<float>(hk.size()),
+-          *dq0 = dalloc<float>((size_t) TMAX * 24 * 256), *dq1 = dalloc<float>((size_t) TMAX * 24 * 256),
++          *dq0 = dalloc<float>((size_t) TMAX * width), *dq1 = dalloc<float>((size_t) TMAX * width),
+           *di0 = dalloc<float>(hqi.size()), *di1 = dalloc<float>(hqi.size()), *dwq = dalloc<float>(256), *dwk = dalloc<float>(256),
+           *dwi = dalloc<float>(128);
+     ck(cudaMemcpy(dqf, hqf.data(), hqf.size() * 4, cudaMemcpyHostToDevice), "up");
+@@ -92,30 +95,30 @@ int main(int argc, char** argv) {
+     for (int64_t T : Ts) {
+         for (int64_t p0 : P0s) {
+             // old chain
+-            ck(cudaMemset(dq0, 0xff, (size_t) T * 24 * 256 * 4), "poison");
+-            ck(cudaMemset(dq1, 0xff, (size_t) T * 24 * 256 * 4), "poison");
++            ck(cudaMemset(dq0, 0xff, (size_t) T * width * 4), "poison");
++            ck(cudaMemset(dq1, 0xff, (size_t) T * width * 4), "poison");
+             ck(cudaMemcpy(dk0, hk.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up");
+             ck(cudaMemcpy(dk1, hk.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up");
+             ck(cudaMemcpy(di0, hqi.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up");
+             ck(cudaMemcpy(di1, hqi.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up");
+             split_q(dqf, dq0, T, nullptr);
+-            rms_rows(dq0, dwq, T * 24, 256, 256, eps, nullptr);
+-            rope(dq0, T, 24, 256, 6144, p0, rs, nullptr);
++            rms_rows(dq0, dwq, T * heads, 256, 256, eps, nullptr);
++            rope(dq0, T, heads, 256, width, p0, rs, nullptr);
+             rms_rows(dk0, dwk, T * 2, 256, 256, eps, nullptr);
+             rope(dk0, T, 2, 256, 512, p0, rs, nullptr);
+             rms_rows(di0, dwi, T * 4, 128, 128, eps, nullptr);
+             rope(di0, T, 4, 128, 512, p0, rs, nullptr);
+             // fused
+-            rms_rope_rows(dqf, 24 * 512, 512, dq1, 6144, dwq, T, 24, 256, eps, p0, rs, nullptr);
++            rms_rope_rows(dqf, 2 * width, 512, dq1, width, dwq, T, heads, 256, eps, p0, rs, nullptr);
+             rms_rope_rows(dk1, 512, 256, dk1, 512, dwk, T, 2, 256, eps, p0, rs, nullptr);
+             rms_rope_rows(di1, 512, 128, di1, 512, dwi, T, 4, 128, eps, p0, rs, nullptr);
+             if (!ck(cudaDeviceSynchronize(), "sync")) return 1;
+             size_t f0 = 0, f1 = 0, f2 = 0;
+-            const size_t nq = diffs(download(dq0, (size_t) T * 24 * 256), download(dq1, (size_t) T * 24 * 256), f0);
++            const size_t nq = diffs(download(dq0, (size_t) T * width), download(dq1, (size_t) T * width), f0);
+             const size_t nk = diffs(download(dk0, (size_t) T * 512), download(dk1, (size_t) T * 512), f1);
+             const size_t ni = diffs(download(di0, (size_t) T * 512), download(di1, (size_t) T * 512), f2);
+             // the poison must be gone everywhere in the fused query output
+-            const std::vector<float> q1 = download(dq1, (size_t) T * 24 * 256);
++            const std::vector<float> q1 = download(dq1, (size_t) T * width);
+             size_t nan = 0;
+             for (float x : q1) nan += x != x;
+             const bool ok = nq == 0 && nk == 0 && ni == 0 && nan == 0;
+@@ -141,15 +144,15 @@ int main(int argc, char** argv) {
+             };
+             const float old_ms = time([&] {
+                 split_q(dqf, dq0, T, nullptr);
+-                rms_rows(dq0, dwq, T * 24, 256, 256, eps, nullptr);
+-                rope(dq0, T, 24, 256, 6144, 100, rs, nullptr);
++                rms_rows(dq0, dwq, T * heads, 256, 256, eps, nullptr);
++                rope(dq0, T, heads, 256, width, 100, rs, nullptr);
+                 rms_rows(dk0, dwk, T * 2, 256, 256, eps, nullptr);
+                 rope(dk0, T, 2, 256, 512, 100, rs, nullptr);
+                 rms_rows(di0, dwi, T * 4, 128, 128, eps, nullptr);
+                 rope(di0, T, 4, 128, 512, 100, rs, nullptr);
+             });
+             const float new_ms = time([&] {
+-                rms_rope_rows(dqf, 24 * 512, 512, dq1, 6144, dwq, T, 24, 256, eps, 100, rs, nullptr);
++                rms_rope_rows(dqf, 2 * width, 512, dq1, width, dwq, T, heads, 256, eps, 100, rs, nullptr);
+                 rms_rope_rows(dk1, 512, 256, dk1, 512, dwk, T, 2, 256, eps, 100, rs, nullptr);
+                 rms_rope_rows(di1, 512, 128, di1, 512, dwi, T, 4, 128, eps, 100, rs, nullptr);
+             });
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 8f25013..91c6e10 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -8616,26 +8616,48 @@ int main(int argc, char** argv) {
+         return 1;
+     }
+     bool prefill_head_alias_bound = false;
++    bool prefill_head_alias_df2_bound = false;
+     const void* prefill_head_alias_at = nullptr;   // where the head came back the first time (or after the last move, #5188)
+     const void* prefill_head_alias_scratch = nullptr;   // and its scratch
+     if (o.prefill_head_alias) {
++        const bool df2_alias_ok =
++#if defined(STRATA_HAVE_DFLASH2)
++            use_df2 && !strata::core::Dflash2Drafter::head_native() &&
++            !df2_vocab_path().empty() && std::filesystem::exists(df2_vocab_path());
++#else
++            false;
++#endif
+         const char* why = !o.serve ? "it needs --serve"
+                         : multi_gpu || !stages.empty() ? "it supports one GPU only"
+                         : o.batch > 0 ? "it does not support --batch"
+                         : o.pipeline_windows > 0 ? "it does not support --pipeline-windows"
+                         : o.short_read > 0 ? "it needs --short-read 0"
+                         : o.expert_cache != 1 && o.expert_cache >= 0 ? "it needs --expert-cache 1 or auto"
+-                        : o.mtp.empty() ? "it needs --mtp"
++                        : (o.mtp.empty() && !df2_alias_ok) ? "it needs --mtp or --draft dflash2 with an existing --mtp-draft-vocab (not STRATA_DF2_HEAD=native)"
+                         : !native_head.loaded() ? "it needs the native output head"
+                         : nullptr;
+         if (why != nullptr) {
+             std::fprintf(stderr, "strata generate: --prefill-head-alias is unavailable: %s\n", why);
+             return 2;
+         }
+-        if (!mtp.bind(wt, &native_head, nullptr, err)) {
++        if (!o.mtp.empty() && !mtp.bind(wt, &native_head, nullptr, err)) {
+             std::fprintf(stderr, "strata generate: --prefill-head-alias: %s\n", err.c_str());
+             return 1;
+         }
++#if defined(STRATA_HAVE_DFLASH2)
++        if (df2_alias_ok) {
++            df2_offer_head();
++            if (!df2.bind(wt, &native_head, df2_vocab_path(), err, -1)) {
++                std::fprintf(stderr, "strata generate: --prefill-head-alias (dflash2): %s\n", err.c_str());
++                return 1;
++            }
++            if (df2.n_draft_vocab() <= 0 || df2.n_draft_vocab() >= g.n_vocab) {
++                std::fprintf(stderr, "strata generate: --prefill-head-alias (dflash2): requires an owned pruned draft head\n");
++                return 1;
++            }
++            prefill_head_alias_df2_bound = true;
++        }
++#endif
+         native_head.unload();
+         prefill_head_alias_bound = true;
+         std::fprintf(stderr, "strata generate: --prefill-head-alias: the %llu-byte output head is prompt workspace\n",
+@@ -13682,7 +13704,7 @@ int main(int argc, char** argv) {
+             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+             return 1;
+         }
+-        if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
++        if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
+         if (peer.valid()) {
+             peer.set_target_flag(ver.h_flag());
+             peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
+@@ -13775,13 +13797,13 @@ int main(int argc, char** argv) {
+         if (use_df2) {   // DFlash2 in the serve loop: one card or a layer split (taps gathered onto the drafter's card), one request at a time
+             std::string why_not;
+             df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
+-            df2_offer_head();
++            if (!prefill_head_alias_df2_bound) df2_offer_head();
+             // where the drafter's weights come from: the last stage's card by default (its head rows and embedding path), as the MTP's
+             const bool df2_on_last = multi_gpu && last_st != nullptr && !df2_first;
+             const bool df2_chain = n_stages > 1;   // the taps come from several verifiers (gather_taps lands them on the drafter's card)
+             if (df2.device() != 0 && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) why_not = "the embedding table sits in CUDA0's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
+             else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
+-            else if (!df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1) ||
++            else if ((!prefill_head_alias_df2_bound && !df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1)) ||
+                      !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
+                      !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not, o.draft_tap_block))) {
+                 if (why_not.empty()) why_not = "the drafter could not be set up";
+@@ -16229,6 +16251,14 @@ int main(int argc, char** argv) {
+                 if (!l.empty() && l.back() == '\r') l.pop_back();
+                 if (l == "STOP") { st->stop_req.store(true); g_prompt_stop_req.store(true); continue; }
+                 std::lock_guard<std::mutex> lk(st->mu);
++                // a STOP read before this request's line is stale; one read after it is for it.  Cleared here, in
++                // order: the main loop cleared it only after popping the line (and a profile save, a VRAM query), so
++                // a STOP the server sent in between was lost and the request ran to max_new.  A BGEN is not cleared
++                // here: in --batch it can be queued while another slot's admission is being stopped
++                if (l.rfind("GEN ", 0) == 0 || l.rfind("GENI ", 0) == 0) {
++                    st->stop_req.store(false);
++                    g_prompt_stop_req.store(false);
++                }
+                 st->lines.push_back(std::move(l));
+                 st->cv.notify_one();
+             }
+@@ -16605,6 +16635,8 @@ int main(int argc, char** argv) {
+         const int S_mtp_narrow = o.draft_auto ? std::min(S_mtp_wide, std::max(2, o.draft_mtp_spec)) : S_mtp_wide;
+         int S_mtp = S_mtp_wide;   // this request's (set when it starts)
+         int S_look = S;   // --draft auto: the widest window a prompt-lookup draft may make for this request (the MTP requests keep the MTP's width, as without DFlash2)
++        int df2_serve_win_cap = S;   // lowered at runtime if a DFlash2 verify window graph capture runs out of VRAM
++        int batch_df2_win_cap = (int) strata::kernels::kVerifyMaxT;   // lowered at runtime if a wide batch DFlash2 graph capture runs out of VRAM
+         if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
+         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
+         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
+@@ -17311,16 +17343,20 @@ int main(int argc, char** argv) {
+         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
+         // so it keeps the conversation it holds
+         auto batch_step = [&]() -> bool {
++        retry_batch_df2:
+             int S = 0;
+             int rows[strata::kernels::kVerifyMaxT] = {};
+             int32_t tok[strata::kernels::kVerifyMaxT] = {}, outb[strata::kernels::kVerifyMaxT] = {};
+             int64_t pos[strata::kernels::kVerifyMaxT] = {};
+             int first[strata::kernels::kVerifyMaxT] = {}, active[strata::kernels::kVerifyMaxT] = {};
+             static size_t next_slot = 0;
++            const size_t saved_next_slot = next_slot;
+             // Each MTP slot uses two rows; rotate slots when more than four are active.
+             int A = 0;
+             // (--batch-mtp: two rows a slot, at most kVerifyNarrowT; the plain windows hold up to kVerifyMaxT)
+-            const int win_cap = batch_mtp ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT;
++            const int win_cap = batch_df2
++                                    ? std::min(batch_df2_win_cap, (int) strata::kernels::kVerifyMaxT)
++                                    : batch_mtp ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT;
+             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
+             // DFlash2 slots: the rows beyond one a slot are SPARE; they carry the slots' drafts, shared evenly in slot order (so the layout of a window
+             // depends on which slots are active, not on the drafts: the captured batch graphs are reused).  More slots than rows: no drafts, the slots
+@@ -17439,6 +17475,15 @@ int main(int argc, char** argv) {
+             }
+             const Clock::time_point w0 = Clock::now();
+             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
++                if (batch_df2 && !drive.d.failed && S > A && err.find("out of memory") != std::string::npos) {
++                    batch_df2_win_cap = S - 1;
++                    std::fprintf(stderr, "strata batch: not enough VRAM left for an %d-row verify window: batch windows are %d rows at most from here\n",
++                                 S, batch_df2_win_cap);
++                    err.clear();
++                    next_slot = saved_next_slot;
++                    strata::core::progress().busy.store(was_busy);
++                    goto retry_batch_df2;
++                }
+                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                 return false;
+             }
+@@ -18763,8 +18808,20 @@ int main(int argc, char** argv) {
+                     }
+                 }
+             }
+-            stop_req.store(false);   // a STOP that arrived between requests is stale
+-            g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
++            // a STOP that arrived between requests is stale.  A GEN / GENI line had it cleared as it was queued (one
++            // sent after it is for it); a BGEN (admit_slot set) and every other line are cleared here as before, unless
++            // a GEN / GENI already waits behind this line (SAVE, GEN, STOP all read before SAVE is handled): its STOP is
++            // then in the flags.  Checked and cleared under the reader's lock, so a GEN it queues now is seen or comes after
++            {
++                std::lock_guard<std::mutex> lk(in_mu);
++                bool gen_waits = false;
++                for (const std::string& q : in_lines)
++                    if (q.rfind("GEN ", 0) == 0 || q.rfind("GENI ", 0) == 0) { gen_waits = true; break; }
++                if (!gen_waits && (admit_slot >= 0 || (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0))) {
++                    stop_req.store(false);
++                    g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
++                }
++            }
+             err.clear();
+             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
+             // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /
+@@ -19201,8 +19258,8 @@ int main(int argc, char** argv) {
+                 }
+                 if (!req_df2 && !req_min_p_set && o.draft_mtp_min_p >= 0.0) req_spec_min_p = o.draft_mtp_min_p;
+                 if (req_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = req_df2; }
+-                S_mtp = req_df2 ? S_mtp_wide : S_mtp_narrow;
+-                S_look = req_df2 ? S : std::min(S, S_mtp_narrow);
++                S_mtp = req_df2 ? std::min(S_mtp_wide, df2_serve_win_cap) : S_mtp_narrow;
++                S_look = req_df2 ? std::min(S, df2_serve_win_cap) : std::min(S, S_mtp_narrow);
+                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
+             }
+             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
+@@ -20161,8 +20218,18 @@ int main(int argc, char** argv) {
+             if (borrow) {
+                 const auto t0 = Clock::now();
+                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);   // still parked
+-                if (donor == nullptr ||
+-                    strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
++                // #7648: the donor can be dropped between the check above and this line - the outgoing conversation's
++                // park drops the copies this request supersedes (drop_superseded), and only one of that park's paths
++                // guards this one (borrow && !keep_branch && park_worth).  That first check already treats a donor that
++                // is not there as a miss ("cannot borrow from a parked conversation (gone)"); this second decision
++                // point now agrees with it - it used to ask the restore of a nullptr donor, which ended the engine.
++                if (donor == nullptr) {
++                    std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
++                                         "(gone); prefilling plainly\n");
++                    borrow = false;
++                    err.clear();
++                } else {
++                if (strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
+                                                                        use_mtp ? &mtp.kv_state() : nullptr, err) !=
+                         strata::core::ConversationRestore::restored) {
+                     // validated above and guarded while parking: a failure here is fatal, as for a whole restore
+@@ -20185,6 +20252,7 @@ int main(int argc, char** argv) {
+                              "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
+                              (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                              conversations.size(), conversations.bytes(), conversations.borrowed());
++                }
+             }
+             if (incoming) {
+                 const auto t0 = swapped_parked ? swap_t0 : Clock::now();
+@@ -22995,7 +23063,7 @@ int main(int argc, char** argv) {
+                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
+                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
+                 }
+-                const int T_mtp = T;
++                int T_mtp = T;
+                 T += chain_n;
+                 const bool timed_round = !first_window;
+                 const Clock::time_point round0 = Clock::now();
+@@ -23188,7 +23256,31 @@ int main(int argc, char** argv) {
+                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
+                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
+                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
+-                if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
++                bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
++                while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
++                       err.find("out of memory") != std::string::npos) {
++                    --T;
++                    T_mtp = std::min(T_mtp, T);
++                    chain_n = std::max(0, T - T_mtp);
++                    df2_serve_win_cap = T;
++                    S_mtp = std::min(S_mtp, T);
++                    S_look = std::min(S_look, T);
++                    policy.disable(T + 1);
++                    std::fprintf(stderr, "strata serve: not enough VRAM left for a %d-token verify window: windows are %d tokens at most from here\n", T + 1, T);
++                    err.clear();
++                    drive.d.layers = 0;
++                    drive.d.experts = 0;
++                    drive.d.failed = false;
++                    if (hist_n > 0) {
++                        strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
++                                                      hist_n, hist_stage.data());
++                        const strata::core::OnDevice on_h(hist_dev);
++                        cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
++                                   cudaMemcpyHostToDevice);
++                    }
++                    run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
++                }
++                if (!run_ok || drive.d.failed) {
+                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
+                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                     return 1;
+diff --git a/engine/tests/core/dflash2_clear_deferred_test.cpp b/engine/tests/core/dflash2_clear_deferred_test.cpp
+new file mode 100644
+index 0000000..ba08e52
+--- /dev/null
++++ b/engine/tests/core/dflash2_clear_deferred_test.cpp
+@@ -0,0 +1,127 @@
++// Regression test for Dflash2Drafter::copy_state_from() and reset() clearing deferred tap ranges.
++// Uses a minimal synthetic DF2P v1 pack; skips with exit code 77 when no CUDA/HIP device is present.
++#include "strata/core/dflash2.hpp"
++
++#include <cuda_runtime.h>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <string>
++
++#ifndef _WIN32
++#include <unistd.h>
++#endif
++
++static int g_fail = 0;
++#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); ++g_fail; } } while (0)
++
++namespace {
++
++bool write_min_df2p(const std::string& path) {
++    const std::string index =
++        "cfg hidden 2560\n"
++        "cfg layers 1\n"
++        "cfg heads 32\n"
++        "cfg kv_heads 8\n"
++        "cfg head_dim 128\n"
++        "cfg inter 7680\n"
++        "cfg window 2048\n"
++        "cfg rope_theta 10000\n"
++        "cfg eps 1e-6\n"
++        "cfg conv_group 16\n"
++        "cfg rank 256\n"
++        "cfg mask_token 0\n"
++        "cfg vocab 1\n"
++        "cfg taps 1\n"
++        "t dummy f32 1 1 0 4\n";
++    std::FILE* f = std::fopen(path.c_str(), "wb");
++    if (!f) return false;
++    const uint32_t hdr[3] = {0x50324644u, 1u, static_cast<uint32_t>(index.size())};  // "DF2P" LE
++    const uint32_t dummy = 0u;
++    const bool ok = std::fwrite(hdr, 4, 3, f) == 3 &&
++                    std::fwrite(index.data(), 1, index.size(), f) == index.size() &&
++                    std::fwrite(&dummy, 4, 1, f) == 1;
++    std::fclose(f);
++    return ok;
++}
++
++struct TempFileGuard {
++    std::filesystem::path path;
++    ~TempFileGuard() {
++        std::error_code ec;
++        std::filesystem::remove(path, ec);
++    }
++};
++
++}  // namespace
++
++int main() {
++    int n_dev = 0;
++    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
++        (void) cudaGetLastError();
++        std::printf("dflash2_clear_deferred_test: no device, skipped\n");
++        return 77;
++    }
++
++    long pid = 0;
++#ifndef _WIN32
++    pid = static_cast<long>(::getpid());
++#endif
++    const auto pack_path = std::filesystem::temp_directory_path() /
++                           ("strata_df2_clear_deferred_" + std::to_string(pid) + ".pack");
++    TempFileGuard guard{pack_path};
++    if (!write_min_df2p(pack_path.string())) {
++        std::fprintf(stderr, "failed to write synthetic pack\n");
++        return 1;
++    }
++
++    std::string err;
++    strata::core::Dflash2Drafter src;
++    strata::core::Dflash2Drafter dst;
++    if (!src.load(pack_path.string(), 0, err)) {
++        std::fprintf(stderr, "src.load failed: %s\n", err.c_str());
++        return 1;
++    }
++    if (!dst.clone_alloc(src, err)) {
++        std::fprintf(stderr, "dst.clone_alloc failed: %s\n", err.c_str());
++        return 1;
++    }
++
++    // 1. reset() clears held deferred rows.
++    CHECK(src.defer_rows(100, 3, err) != nullptr);
++    CHECK(src.has_deferred());
++    CHECK(src.deferred_hi() == 103);
++    src.reset();
++    CHECK(!src.has_deferred());
++    CHECK(src.deferred_hi() == 0);
++
++    // 2. copy_state_from() clears destination stale deferred rows.
++    CHECK(dst.defer_rows(200, 4, err) != nullptr);
++    CHECK(dst.has_deferred());
++    CHECK(dst.deferred_hi() == 204);
++    CHECK(dst.copy_state_from(src, err));
++    CHECK(!dst.has_deferred());
++    CHECK(dst.deferred_hi() == 0);
++
++    // 3. copy_state_from() does not inherit or preserve deferred state when src also deferred rows.
++    CHECK(src.defer_rows(300, 2, err) != nullptr);
++    CHECK(src.has_deferred());
++    CHECK(dst.defer_rows(400, 1, err) != nullptr);
++    CHECK(dst.copy_state_from(src, err));
++    CHECK(!dst.has_deferred());
++    CHECK(dst.deferred_hi() == 0);
++
++    // 4. Subsequent defer_rows() starts cleanly from the new position.
++    CHECK(dst.defer_rows(500, 2, err) != nullptr);
++    CHECK(dst.has_deferred());
++    CHECK(dst.deferred_hi() == 502);
++
++    if (g_fail != 0) {
++        std::fprintf(stderr, "dflash2_clear_deferred_test: %d failed\n", g_fail);
++        return 1;
++    }
++    std::printf("dflash2_clear_deferred_test: ok\n");
++    return 0;
++}
+diff --git a/engine/tests/prefill/qsa_query_rows_test.cpp b/engine/tests/prefill/qsa_query_rows_test.cpp
+new file mode 100644
+index 0000000..8469b1c
+--- /dev/null
++++ b/engine/tests/prefill/qsa_query_rows_test.cpp
+@@ -0,0 +1,55 @@
++// Exercise the split/gate kernels' launch span and offsets. Distinct signed tags identify both
++// halves of every projected head without depending on float16 or sigmoid rounding.
++#include "strata/prefill/qsa_query_rows.hpp"
++
++#include <cstdio>
++#include <vector>
++
++using strata::prefill::QsaQueryRows;
++
++template<class Rows>
++bool check(int heads, int padding) {
++    constexpr int tokens = 65, dim = 256;
++    const int width = heads * dim, stride = width + padding;
++    const int count = tokens * width;
++    const int64_t ld16 = Rows::output_stride(padding ? stride : 0);
++    if (Rows::elements(tokens) != count || ld16 != stride) {
++        std::fprintf(stderr, "wrong launch span or stride (heads %d, padding %d)\n", heads, padding);
++        return false;
++    }
++
++    std::vector<int> projected(2 * count);
++    std::vector<int> want_gate(tokens * stride, 0), got_gate(tokens * stride, 0);
++    for (int t = 0; t < tokens; ++t) {
++        for (int h = 0; h < heads; ++h) {
++            for (int d = 0; d < dim; ++d) {
++                const int tag = t * width + h * dim + d + 1;
++                const int head_start = t * (2 * width) + h * (2 * dim);
++                projected[head_start + d] = tag;
++                projected[head_start + dim + d] = -tag;
++                want_gate[t * stride + h * dim + d] = -tag;
++            }
++        }
++    }
++    for (int64_t i = 0; i < Rows::elements(tokens); ++i) {
++        const int64_t q = Rows::query_offset(i);
++        if (projected.at(q) != i + 1) {
++            std::fprintf(stderr, "wrong Q at lane %lld (heads %d)\n", (long long) i, heads);
++            return false;
++        }
++        got_gate.at(Rows::output_offset(i, ld16)) = projected.at(q + Rows::head_dim);
++    }
++    if (got_gate != want_gate) {   // includes every padding slot
++        std::fprintf(stderr, "wrong gate rows (heads %d, padding %d)\n", heads, padding);
++        return false;
++    }
++    return true;
++}
++
++int main() {
++    for (int pad : {0, 64}) {
++        if (!check<QsaQueryRows<16, 256>>(16, pad) || !check<QsaQueryRows<24, 256>>(24, pad) ||
++            !check<strata::prefill::CompiledQsaQueryRows>(strata::core::kCompiledGeometry.n_head, pad)) return 1;
++    }
++    return 0;
++}
+diff --git a/terminal/serve/frontend.py b/terminal/serve/frontend.py
+index abb58ec..6055251 100644
+--- a/terminal/serve/frontend.py
++++ b/terminal/serve/frontend.py
+@@ -2269,10 +2269,22 @@ class OutputParser:
+         head = self.line + self.buf[:i]
+         before = self.buf[i - 1] if i else self.line[-1:]
+         after = self.buf[i + len(THINK_END):]
++        if before == "`" and len(head) - len(head.rstrip("`")) >= 3:
++            # EMPTY-0229: three backticks or more right before the tag are a code fence the model closed (a draft block in the thinking, then
++            # `</think>` glued to its fence, then the answer: GSQ-RCO-IQ3_XXS writes "```</think>```python ..." in about a quarter of the turns), not
++            # an inline quote of the tag.  Quoting the tag in inline code is one backtick; the old pair rule made the answer reasoning and the reply empty.
++            return False
+         if before not in ('"', "'", "`"):
+             # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
+             # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
+-            if (head.rstrip().endswith("`") or not head.strip()) and (self.ticks + head.count("`")) % 2 == 1:
++            # EMPTY-0229: the parity is taken from the tracked state, as `_in_code` does, not from the backticks of `head`: a delta that holds a closing
++            # fence, the tag on the next line and the answer (several tokens at once, MTP drafts) counted that fence's three backticks as an open span
++            # when the fence's own opener had gone out in an earlier delta, and the thinking never ended (the same text in one piece, or token by token, ended it).
++            snap = self._snap()
++            self._track(self.buf[:i])
++            line_now, ticks_now = self.line, self.ticks
++            self._restore(snap)
++            if (line_now.rstrip().endswith("`") or not line_now.strip()) and (ticks_now + line_now.count("`")) % 2 == 1:
+                 if not after.strip():
+                     return None
+                 return after.lstrip().startswith("`")
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 274df0b..5623964 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -6206,6 +6206,15 @@ class Service:
+                 return self.tok.encode(text, parse_special=True, plain=plain)
+             return self.tok.encode(text, parse_special=True)
+ 
++        def safe_head_ids(msgs):
++            """head_ids, but a prefix the chat template will not render alone is no reason to refuse the request (#8183, #8370, #8420): Qwen's templates raise "No user query found in messages." for a
++            head that holds only the system message, and the app marks exactly that head on the first turn of an agent chat.  The request goes on without a pinned prefix, said in the log."""
++            try:
++                return head_ids(msgs)
++            except ValueError as e:                           # TemplateRequestError is one; so is any refusal of the template's raise_exception
++                print(f"[strata] strata_prefix {what} ignored: the chat template does not render that part of the conversation alone ({e})", flush=True)
++                return None
++
+         if "tokens" in spec:
+             n = spec["tokens"]
+         elif "messages" in spec:
+@@ -6214,7 +6223,9 @@ class Service:
+                 print(f"[strata] strata_prefix.messages={k} ignored: the request has {len(messages)} message(s) and the "
+                       "prefix must leave at least the last one", flush=True)
+                 return {}
+-            head = head_ids(messages[:k])
++            head = safe_head_ids(messages[:k])
++            if head is None:
++                return {}
+             n = lcp(head, ids)
+         else:
+             i, chars = spec["message"], spec["chars"]
+@@ -6223,7 +6234,9 @@ class Service:
+                 print(f"[strata] strata_prefix ignored: message {i} has no text of {chars} characters", flush=True)
+                 return {}
+             cut = messages[:i] + [{**messages[i], "content": text[:chars] + self.PREFIX_END}]
+-            head = head_ids(cut)
++            head = safe_head_ids(cut)
++            if head is None:
++                return {}
+             n = lcp(head, ids)
+         if n < 1 or n >= len(ids) - 1:
+             print(f"[strata] strata_prefix {what} ignored: it leaves no usable prefix of the {len(ids)}-token prompt "
+diff --git a/terminal/serve/test_parser_think_end_quotes.py b/terminal/serve/test_parser_think_end_quotes.py
+index 5aa161b..7c2f719 100644
+--- a/terminal/serve/test_parser_think_end_quotes.py
++++ b/terminal/serve/test_parser_think_end_quotes.py
+@@ -47,6 +47,55 @@ class ThinkEndQuotes(unittest.TestCase):
+         self.check("used `x`\n" + END + "\n\n`code` block", "used `x`\n", "`code` block")
+         self.check("plan\n" + END + "\n\n`code` block", "plan\n", "`code` block")
+ 
++    def test_a_closed_code_fence_glued_to_the_tag_ends_the_thinking_empty0229(self):
++        """GSQ-RCO-IQ3_XXS writes a draft code block in the thinking and ends it with the fence and the tag in one piece; the answer follows at once.  The pair rule
++        took the tag for a quote between two backtick runs: the whole turn stayed reasoning and the reply was empty (16 of 60)."""
++        fence = "`" * 3
++        draft = fence + "python\ndef f(n):\n    return n > 1\n" + fence
++        answer = fence + "python\ndef f(n):\n    return n > 1\n" + fence
++        self.check(draft + END + answer, draft, answer)
++        self.check("Simple.\n" + draft + END + "\n\n" + answer, "Simple.\n" + draft, answer)
++        self.check(draft + END + "x", draft, "x")
++        self.check("code: " + fence + END + "ok", "code: " + fence, "ok")
++
++    def test_a_fence_glued_tag_at_the_end_of_the_turn_is_still_the_end(self):
++        fence = "`" * 3
++        self.check(fence + "python\nx\n" + fence + END, fence + "python\nx\n" + fence, "")
++
++    def check_every_split(self, text, reasoning, content):
++        """The text fed in two pieces cut at every position (the tag and the fence cut in the middle included), and one character at a time."""
++        want = {"reasoning": reasoning, "content": content}
++        for k in range(len(text) + 1):
++            p = OutputParser(thinking=True)
++            ev = p.feed(text[:k]) + p.feed(text[k:]) + p.finish()
++            got = {kind: "".join(e.text for e in ev if e.kind == kind) for kind in ("reasoning", "content")}
++            self.assertEqual(got, want, (text, k))
++
++    def test_the_fence_forms_at_every_split_empty0229(self):
++        f3, f4 = "`" * 3, "`" * 4
++        body = "python\ndef f(n):\n    return n > 1\n"
++        for text, reasoning, content in (
++                (f3 + body + f3 + END + f3 + body + f3, f3 + body + f3, f3 + body + f3),                 # the form of the 16 empty turns
++                (f3 + body + f3 + END + "\n\n" + f3 + body + f3, f3 + body + f3, f3 + body + f3),
++                (f3 + body + f3 + "\n" + END + "\n" + f3 + body + f3, f3 + body + f3 + "\n", f3 + body + f3),     # on its own line: always ended it
++                (f3 + body + f4 + END + "ok", f3 + body + f4, "ok"),                                       # four backticks
++                ("x " + f3 + END + "ok", "x " + f3, "ok")):
++            with self.subTest(text=text[:30]):
++                self.check_every_split(text, reasoning, content)
++                self.check(text, reasoning, content)
++
++    def test_a_prose_quote_of_the_tag_stays_reasoning_empty0229(self):
++        quote = "the closing tag `" + END + "` ends the thinking"
++        for tail in ("", " and I keep going.\n"):
++            text = quote + tail + END + "\n\nanswer"
++            with self.subTest(tail=tail):
++                self.check_every_split(text, quote + tail, "answer")
++                self.check(text, quote + tail, "answer")
++
++    def test_one_backtick_before_the_tag_is_still_a_quote(self):
++        text = "plan call `" + END + "x` and on\n" + END + "\n\nanswer"
++        self.check(text, "plan call `" + END + "x` and on\n", "answer")
++
+     def test_no_quote_at_all(self):
+         self.check("plan" + END + "answer", "plan", "answer")
+         self.check("Simple.\n" + END + "\n\n2", "Simple.\n", "2")
+diff --git a/terminal/serve/test_server.py b/terminal/serve/test_server.py
+index 22e0089..4a62f80 100644
+--- a/terminal/serve/test_server.py
++++ b/terminal/serve/test_server.py
+@@ -1859,6 +1859,33 @@ class SharedPrefix(unittest.TestCase):
+             with self.assertRaises(ValueError, msg=bad):
+                 self.svc.prepare(self.MSGS, None, {}, 16, req={"strata_prefix": bad})
+ 
++    def test_a_head_the_template_refuses_alone_is_ignored_not_refused(self):
++        """#8183 / #8370 / #8420: the app marks the leading system message as the prefix of a first agent turn; Qwen's template raises "No user query found in messages." for a head with no user turn, which
++        made every new chat a 400.  The request must go on, with no pin."""
++        with tempfile.TemporaryDirectory() as d:
++            tpl = Path(d) / "chat_template.jinja"
++            tpl.write_text("{% set ns = namespace(user=false) %}{% for m in messages %}{% if m.role == 'user' %}{% set ns.user = true %}{% endif %}{% endfor %}"
++                           "{% if not ns.user %}{{ raise_exception('No user query found in messages.') }}{% endif %}"
++                           "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}", encoding="utf-8")
++            svc = Service(MockEngine(self.tok, "ok", max_context=CTX), self.tok, ChatTemplate(tpl))
++            msgs = [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "Hello"}]
++            for spec in ({"messages": 1}, {"message": 0, "chars": 3}):
++                req = {"strata_prefix": spec}
++                if "chars" in spec:
++                    msgs_c = [{"role": "user", "content": "Hello there, friend"}]
++                else:
++                    msgs_c = msgs
++                with contextlib.redirect_stdout(io.StringIO()) as said:
++                    ids, _, _ = svc.prepare(msgs_c, None, {}, 16, req=req)
++                self.assertTrue(ids, spec)
++                if "chars" not in spec:
++                    self.assertEqual(req["strata_prefix"], {}, spec)
++                    self.assertIn("ignored", said.getvalue())
++                    self.assertIn("No user query found", said.getvalue())
++            # the whole conversation still refuses a template that finds no user turn: the 400 of #365 is unchanged
++            with self.assertRaises(ValueError):
++                svc.prepare([{"role": "system", "content": "Only a system."}], None, {}, 16)
++
+     def test_chars_end_inside_a_message(self):
+         # a document and its question in ONE message: the prefix is the first 160 characters of it
+         text = "DOC " * 40 + "Which word repeats?"
