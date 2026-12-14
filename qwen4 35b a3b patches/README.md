@@ -271,6 +271,17 @@ Copy `run/qwen4-35b-q4kxl.json` and/or `run/qwen4-35b-q6kxl.json` and replace `/
 | `patches/05-qwen4-q8-mtp1207-sm60-hfma2-flashattn.patch` | Incremental 11-file patch on top of `04` adding zero-VRAM `Q8_0` in-place packing + `LDG.128` GEMV (`STRATA_Q8_INPLACE=1`), `STRATA_GR_Q8_SM60=12` packed `HFMA2` HC, pipelined `LDG.128` `Q8_0` GPU experts, and **GP100 `HFMA2` FlashDecoding Split-K `int8` decode attention (`qsa_attn_sm60.cuh`, `STRATA_ATTN_SM60_HFMA2=1`)** |
 | `patches/06-qwen4-peft-lora.patch` | Incremental 8-file patch adding **opt-in runtime Hugging Face PEFT LoRA** support (`--lora PATH`, `--lora-scale S`) for Qwen4 QSA `q_proj`/`k_proj`/`v_proj`/`o_proj` projections (zero overhead & bit-identical when omitted) |
 | `patches/07-p100-sm60-zen3-optin.patch` | Incremental 21-file **all-opt-in** patch (default OFF, zero changes to stock paths) adding Zen 3 AVX2 CMake tuning (`STRATA_CPU_OPT_ZNVER3=ON`), dual-CCD local work-stealing queues (`STRATA_POOL_CCD_LOCAL=1`), low-spill Zen 3 multi-token AVX2 dots (`STRATA_KQ256_ZEN3=1`), Pascal `sm_60` `k8v4` hybrid HFMA2 decode attention (`STRATA_ATTN_SM60_HYBRID=1`), unified KV stream copy (`STRATA_KV_COPY_UNIFIED=1`), `sm_60` 2-stage bit-plane LM head (`STRATA_VHEAD_BITPLANE_SM60=1`), `sm_60` K-tiled GDN chunk kernel (`STRATA_GDN_CHUNK_SM60=1`), `q8_sm60` HFMA2 path (`STRATA_GEMV_SM60_HFMA2=1`), and optional `sm_60` spill/L1 CMake switches (`STRATA_SM60_OPT_BOUNDS`, `STRATA_SM60_L1_GLOBAL`) |
+| `patches/08-phase1-p0-bugfixes-f2i-ple-df2.patch` | Phase 1 P0 bugfixes: `sm_60` `F2I.F16` elimination (`0` hits), PLE RAM lock fast path, DFlash2 & `serve` hardening |
+| `patches/09-phase2a-suffix-drafter-v5-shadowsam.patch` | Phase 2A: SuffixDrafter v5, ShadowSam, `PackBpeCodec`, and `STRATA_DF2_SHADOW_SKIP` |
+| `patches/10-phase2b-basalt-iq-kq-base-avx2.patch` | Phase 2B: Basalt `b083f6b` IQ AVX2 & `ff145e0` base AVX2 K-Quant kernels (Zen 3 non-VNNI optimal) |
+| `patches/11-phase2c-basalt-cpuwarm-4bit-router.patch` | Phase 2C: Basalt `CpuWarm` 4-bit router L3 pre-warming (`STRATA_CPU_WARM=1..4`, opt-in) |
+| `patches/12-phase3-ubtree-df2-ctx-vocab.patch` | Phase 3: `STRATA_UBTREE` (CLI + `--serve`), DFlash2 dynamic context vocab (`STRATA_DF2_CTX_VOCAB`), and `STRATA_DF2_CONF_SCALE` |
+| `patches/13-phase4-qsa-lsa-scan-verify-share.patch` | Phase 4: FP32 3-pass `STRATA_QSA_LSA_SCAN` (`sm_60`-safe) and `STRATA_QSA_VERIFY_SHARE` (shared KV resolve + decode attention) |
+| `patches/14-phase5-3-vision-avx2-serve-streaming.patch` | Phase 5.3: Vision AVX2 bicubic resampler + Zen 3 CMake tuning (`read+decode+prepare 35.3 → 19.3 ms`) & O(N) Python streaming collectors |
+| `patches/15-phase5-1-mtp-single-stream-opts.patch` | Phase 5.1: `mtp_greedy_select_prob_kernel`, `STRATA_MTP_PRIORITY`, `STRATA_MTP_FUSE_HEAD_GR`, `native_mmvq_pair` |
+| `patches/16-phase5-2-sm60-micro-opts.patch` | Phase 5.2: `STRATA_RESIDENT_PLAN_FAST=1|2`, `float4` gated MoE combine, 2048-wide BF16 GEMV + aux CTA, `route_topk_logits<256,8>`, prefill fused `gr_combine_f32_write_norm_rs[_inject]` / `bf16_dot_rows` / `gdn_conv_l2_reg` with `sm_60` launch_bounds guard (`0` new spills) |
+| `patches/strata-qwen4-p100-v0230-phase1-5-rollup.patch` | Single combined rollup of incremental patches `08..16` on top of `06+07` |
+| `patches/17-qwen4-moe-topk16-watch-your-norms.patch` | Opt-in inference-time MoE Top-K `8 → 16` + **Watch Your Norms (EMNLP 2026 Eq. 4)** (`--moe-topk 16 --moe-norm-k 8`, `0` new `sm_60` spills, default `k=8` bit-identical) |
 | `src/peft_lora.{hpp,cu}`, `src/qsa_attn_sm60.cuh`, `src/q8_sm60.cuh`, `src/dflash2.cu`, `src/kq_dots_avx2.{hpp,cpp}`, `src/kq_avx2.cpp`, `src/kq_dense_sm60.cuh`, `src/kq_expert_sm60.cuh` | Standalone readable copies of the custom Pascal `sm_60` CUDA and Haswell AVX2 kernel sources |
 | `profiles/expert-profile-qwen4-40x256.bin` | Pre-trained 40×256 Qwen4 expert routing profile (82 KB) |
 | `run/qwen4-35b-q4kxl.json`, `run/qwen4-35b-q6kxl.json`, `run/qwen4-35b-q8_0.json` | Tuned 256K-context config templates (`--vram-reserve-mib 448` + DFlash2 for Q4/Q6; Dec 7 Unsloth MTP `rt-iq4nl`, `STRATA_ATTN_SM60_HFMA2=1`, `STRATA_SELECT_LONG_AT=0`, `STRATA_Q8_INPLACE=1`, `STRATA_GR_Q8_SM60=12`, `--vram-reserve-mib 256` for Q8_0) |
@@ -294,6 +305,26 @@ Patch `06-qwen4-peft-lora.patch` adds zero-overhead, opt-in runtime loading for 
   - `--lora-scale 0.0` vs stock (no `--lora`): **128/128 greedy tokens bit-identical**, zero `GEMM_EX` or CUDA Graph errors.
   - Decode speed with `--lora-scale 1.0`: **97.5–98.3 tok/s** (virtually identical to stock).
   - Controlled cold-start Oh My Pi (`omp`) agent A/B benchmark (`harness-hub/Qwen4-35B-A3B-omp-adapted-xhigh-preview`, both arms performing 3–4 visual screenshot checks): **-62.9% output tokens** (`88.4K → 32.8K`) and **-55.4% wall time** (`24.0 min → 10.7 min`), plus stress-tested across a 70-turn / 5.75M KV cache / 16-image multimodal session with zero errors.
+
+---
+
+## Optional: Phase 1–5 `v0.2.30` Backports, BF16 Engram SSD Direct & MoE Top-K 16 (`--moe-topk 16`)
+
+Incremental patches `08..16` (also bundled as `patches/strata-qwen4-p100-v0230-phase1-5-rollup.patch`) plus `17-qwen4-moe-topk16-watch-your-norms.patch` backport Strata `v0.2.30` / Basalt improvements to Tesla P100 (`sm_60`) + Zen 3 with strict `sm_60` spill (`529` total, `0` new) and `SASS F2I.F16 = 0` gates:
+
+- **Recommended opt-in runtime flags (`p100-5950x-v2`):** `STRATA_PF_FUSE_COMBINE_WRITE=1`, `STRATA_PF_FUSE_INJECT=1`, `STRATA_PF_SG_DOT=1`, `STRATA_GDN_CONVL2=1`, `STRATA_RESIDENT_PLAN_FAST=1`, `STRATA_CPU_WARM=1`, plus `STRATA_QSA_VERIFY_SHARE=1` with MTP.
+- **Measured on Tesla P100-PCIE-16GB + Ryzen 9 5950X (Windows 11, Clang + CUDA 12.8):**
+  - `Q8_0` + Dec 7 MTP short code decode: **67.0 tok/s** (**+22.7%** vs Phase 0 baseline); 64K / 100K Needle PASS (**1,002.2 pp / 72.9 dec tok/s** at 100K ctx).
+  - `GSQ-RCO IQ3_XXS` + Dec 7 MTP 20K prompt: **1,075.8 pp / 119.1 dec tok/s** (**+12.0%** prefill), Needle PASS.
+  - `UD-Q6_K_XL` + DFlash2 + `STRATA_DF2_CTX_VOCAB`: **82.2 tok/s** avg; JSON edit with SuffixDrafter v5: **104.5 tok/s** (`90.8%` draft accept).
+  - CPU `strata-vision` (`AVX2` bicubic + `znver3`): `read+decode+prepare` **35.34 ms → 19.31 ms** (-45%).
+- **BF16 Engram (`--ple bf16` / `--ple-io direct` + `STRATA_PLE_AUTO_RAM=0`) & Opt-in MoE Top-K 16 + Watch Your Norms Eq. 4 (`--moe-topk 16 --moe-norm-k 8`):**
+  - Keeps the 41.0 GB BF16 PLE shard on SSD with direct unbuffered reads (**0 GB RAM used**, probed `154K–168K rows/s`, 0 s RAM lock wait).
+  - Divides all top-16 expert probabilities by the sum of top-8 probabilities ($\tilde{w}_i^{(16)} = p_{(i)} / \sum_{m=1}^{8} p_{(m)}$), preserving training-time residual norm while keeping the shared-expert gate and 1-layer MTP drafter (`k=8`) unchanged.
+  - Live P100 A/B (`Dec 7 MTP`, `--max-context 32768`):
+    - `IQ3_XXS` + `Q8_0 PLE` (`k=8`, 100% VRAM): **99.2 tok/s** short / **1,001.2 pp, 73.2 dec tok/s** (18.8K Needle PASS)
+    - `IQ3_XXS` + `BF16 PLE (SSD direct)` + `k=16 (WYN norm_k=8)` (100% VRAM, +1.5 MiB verify): **78.4 tok/s** short (-21%) / **822.1 pp, 70.6 dec tok/s** (18.8K Needle PASS)
+    - `UD-Q6_K_XL` + `BF16 PLE (SSD direct)` + `k=16 (WYN norm_k=8)` (4,537/10,240 VRAM + CPU pool): **50.4 tok/s** short (clean GPU+CPU hybrid pass)
 
 ---
 

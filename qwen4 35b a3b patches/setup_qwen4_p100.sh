@@ -16,6 +16,9 @@
 # Options:
 #   --quant q4|q6|q8         Unsloth quant: q4 (UD-Q4_K_XL, default), q6 (UD-Q6_K_XL), or q8 (Q8_0)
 #   --drafter auto|mtp|dflash2  Draft model: auto (mtp for q8, dflash2 for q4/q6), mtp (Dec 7 Unsloth IQ4_NL+Q4_0), or dflash2
+#   --ple q8|bf16            Engram (PLE) table: q8 (21.8 GB RAM resident, default) or bf16 (41.0 GB SSD direct read / 0 RAM)
+#   --moe-topk 8|16          Opt-in inference-time active experts per token (default: 8; 16 enables Watch Your Norms Eq. 4)
+#   --moe-norm-k 8|16        Watch Your Norms denominator rank count when --moe-topk 16 (default: 8)
 #   --strata-dir DIR         Where to clone & build Strata (default: ~/Strata-qwen4)
 #   --data-dir DIR           Where to store model/pack/drafter/config (default: ~/strata-data/qwen4-35b-<quant>)
 #   --cuda-dir DIR           Path to CUDA 12.x toolkit root (auto-detected if omitted)
@@ -33,6 +36,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 QUANT="${QUANT:-q4}"
 DRAFTER="${DRAFTER:-auto}"
+PLE="${PLE:-q8}"
+MOE_TOPK="${MOE_TOPK:-8}"
+MOE_NORM_K="${MOE_NORM_K:-8}"
 STRATA_DIR="${STRATA_DIR:-$HOME/Strata-qwen4}"
 DATA_DIR="${DATA_DIR:-}"
 CUDA_DIR="${CUDA_DIR:-}"
@@ -47,6 +53,9 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --quant)         QUANT="$2"; shift 2 ;;
     --drafter)       DRAFTER="$2"; shift 2 ;;
+    --ple)           PLE="$2"; shift 2 ;;
+    --moe-topk)      MOE_TOPK="$2"; shift 2 ;;
+    --moe-norm-k)    MOE_NORM_K="$2"; shift 2 ;;
     --strata-dir)    STRATA_DIR="$2"; shift 2 ;;
     --data-dir)      DATA_DIR="$2"; shift 2 ;;
     --cuda-dir)      CUDA_DIR="$2"; shift 2 ;;
@@ -120,6 +129,29 @@ case "$DRAFTER" in
     ;;
 esac
 
+case "$PLE" in
+  q8|Q8|q8_0|Q8_0) PLE="q8"; PLE_DESC="Q8_0 Engram (RAM resident)" ;;
+  bf16|BF16)       PLE="bf16"; PLE_DESC="BF16 Engram (SSD direct / 0 RAM)" ;;
+  *)
+    echo "ERROR: Unsupported --ple '$PLE'. Use 'q8' or 'bf16'." >&2
+    exit 1
+    ;;
+esac
+case "$MOE_TOPK" in
+  8|16) ;;
+  *)
+    echo "ERROR: Unsupported --moe-topk '$MOE_TOPK'. Use '8' or '16'." >&2
+    exit 1
+    ;;
+esac
+case "$MOE_NORM_K" in
+  8|16) ;;
+  *)
+    echo "ERROR: Unsupported --moe-norm-k '$MOE_NORM_K'. Use '8' or '16'." >&2
+    exit 1
+    ;;
+esac
+
 [[ -z "$DATA_DIR" ]] && DATA_DIR="$HOME/strata-data/$DEFAULT_SUBDIR"
 STRATA_DIR="$(realpath -m "$STRATA_DIR")"
 DATA_DIR="$(realpath -m "$DATA_DIR")"
@@ -130,6 +162,8 @@ echo "==================================================================="
 echo " Patch bundle: $SCRIPT_DIR"
 echo " Quantization: $HF_DIR (--quant $QUANT_TAG)"
 echo " Drafter:      $DRAFTER_DESC (--drafter $DRAFTER)"
+echo " Engram (PLE): $PLE_DESC (--ple $PLE)"
+echo " MoE Top-K:    k=$MOE_TOPK (norm_k=$MOE_NORM_K)"
 echo " Strata dir:   $STRATA_DIR"
 echo " Data dir:     $DATA_DIR"
 echo " GPU index:    $GPU_IDX (CUDA_DEVICE_ORDER=PCI_BUS_ID)"
@@ -187,6 +221,8 @@ INCR_PATCH4="$SCRIPT_DIR/patches/04-qwen4-q8-iq-sm60-avx2.patch"
 INCR_PATCH5="$SCRIPT_DIR/patches/05-qwen4-q8-mtp1207-sm60-hfma2-flashattn.patch"
 INCR_PATCH6="$SCRIPT_DIR/patches/06-qwen4-peft-lora.patch"
 INCR_PATCH7="$SCRIPT_DIR/patches/07-p100-sm60-zen3-optin.patch"
+ROLLUP_V0230="$SCRIPT_DIR/patches/strata-qwen4-p100-v0230-phase1-5-rollup.patch"
+INCR_PATCH17="$SCRIPT_DIR/patches/17-qwen4-moe-topk16-watch-your-norms.patch"
 if [[ ! -f "$FULL_PATCH" ]]; then
   echo "ERROR: Patch not found at $FULL_PATCH" >&2
   exit 1
@@ -224,6 +260,14 @@ fi
 if [[ -f "$INCR_PATCH7" ]] && ! grep -q "STRATA_POOL_CCD_LOCAL" engine/src/kernels/cpu/pool.cpp 2>/dev/null; then
   git apply --whitespace=nowarn "$INCR_PATCH7"
   echo "      Applied 07-p100-sm60-zen3-optin.patch (opt-in sm_60 & Zen 3 / dual-CCD switches)."
+fi
+if [[ -f "$ROLLUP_V0230" ]] && ! grep -q "STRATA_RESIDENT_PLAN_FAST" engine/src/kernels/cuda/verify_kernels.cu 2>/dev/null; then
+  git apply --whitespace=nowarn "$ROLLUP_V0230"
+  echo "      Applied strata-qwen4-p100-v0230-phase1-5-rollup.patch (Phase 1-5 sm_60 + Zen 3 upgrades)."
+fi
+if [[ -f "$INCR_PATCH17" ]] && ! grep -q "native_router_set_topk_override" engine/include/strata/kernels/native_router.hpp 2>/dev/null; then
+  git apply --whitespace=nowarn "$INCR_PATCH17"
+  echo "      Applied 17-qwen4-moe-topk16-watch-your-norms.patch (opt-in --moe-topk 16 + Watch Your Norms Eq. 4)."
 fi
 
 # ---------------------------------------------------------------------------
@@ -292,15 +336,23 @@ PROF_PATH="$DATA_DIR/packs/expert-profile-qwen4-40x256.bin"
 TRUNK_GGUF="$MODEL_DIR/$TRUNK_NAME"
 SHARD1="$MODEL_DIR/$SHARD1_REL"
 ENGRAM_Q8="$MODEL_DIR/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+ENGRAM_BF16="$MODEL_DIR/engram/Qwen4-35B-A3B-engram-BF16.gguf_file"
+if [[ "$PLE" == "bf16" ]]; then
+  ENGRAM_FILE="$ENGRAM_BF16"
+  ENGRAM_HF="engram/Qwen4-35B-A3B-engram-BF16.gguf_file"
+else
+  ENGRAM_FILE="$ENGRAM_Q8"
+  ENGRAM_HF="engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+fi
 MMPROJ="$MODEL_DIR/mmproj-F16.gguf"
 
 mkdir -p "$MODEL_DIR" "$DATA_DIR/packs" "$DF2_HF_DIR" "$MTP_DIR"
 
 if [[ $SKIP_DOWNLOAD -eq 0 ]]; then
-  echo "[5/7] Downloading $HF_DIR shard 1 + Q8_0 engram + $DRAFTER_DESC ..."
+  echo "[5/7] Downloading $HF_DIR shard 1 + $PLE_DESC + $DRAFTER_DESC ..."
   HF_FILES=(
     "$SHARD1_REL"
-    "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+    "$ENGRAM_HF"
   )
   [[ $WITH_VISION -eq 1 ]] && HF_FILES+=("mmproj-F16.gguf")
   [[ "$DRAFTER" == "mtp" ]] && HF_FILES+=("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
@@ -329,7 +381,7 @@ else
   fi
 fi
 
-for req_file in "$SHARD1" "$ENGRAM_Q8"; do
+for req_file in "$SHARD1" "$ENGRAM_FILE"; do
   if [[ ! -f "$req_file" ]]; then
     echo "ERROR: Expected model file missing: $req_file" >&2
     exit 1
@@ -400,12 +452,12 @@ PHYS_CORES="$(lscpu -p=CORE,SOCKET 2>/dev/null | grep -v '^#' | sort -u | wc -l 
 
 echo "[7/7] Writing ready-to-run config ($CFG_OUT) and launcher ($START_SCRIPT) ..."
 "$PY" - "$SCRIPT_DIR/run/$TPL_NAME" "$CFG_OUT" \
-  "$STRATA_DIR" "$DATA_DIR" "$TPL_PLACEHOLDER" "$CUDA_DIR" "$GPU_IDX" "$PORT" "$WITH_VISION" "$PHYS_CORES" "$DRAFTER" "$MTP_RT_DIR" "$DF2_PACK" <<'PYEOF'
+  "$STRATA_DIR" "$DATA_DIR" "$TPL_PLACEHOLDER" "$CUDA_DIR" "$GPU_IDX" "$PORT" "$WITH_VISION" "$PHYS_CORES" "$DRAFTER" "$MTP_RT_DIR" "$DF2_PACK" "$PLE" "$ENGRAM_FILE" "$MOE_TOPK" "$MOE_NORM_K" <<'PYEOF'
 import json, sys
 from pathlib import Path
 
 (tpl_path, out_path, strata_dir, data_dir, data_ph, cuda_dir, gpu_idx, port,
- with_vision, cores, drafter, mtp_rt_dir, df2_pack) = sys.argv[1:14]
+ with_vision, cores, drafter, mtp_rt_dir, df2_pack, ple, engram_file, moe_topk, moe_norm_k) = sys.argv[1:18]
 cfg = json.loads(Path(tpl_path).read_text())
 
 def sub(s):
@@ -436,6 +488,15 @@ cfg["gpu"] = int(gpu_idx)
 cfg["port"] = int(port)
 
 args = cfg["args"]
+set_flag(args, "--ple-gguf", engram_file)
+if ple == "bf16":
+    set_flag(args, "--ple-io", "direct")
+    cfg.setdefault("env", {})["STRATA_PLE_AUTO_RAM"] = "0"
+else:
+    set_flag(args, "--ple-io", "ram")
+if int(moe_topk) != 8:
+    set_flag(args, "--moe-topk", str(moe_topk))
+    set_flag(args, "--moe-norm-k", str(moe_norm_k))
 if drafter == "mtp":
     cfg["drafting"] = "mtp"
     cfg.pop("dflash2", None)
