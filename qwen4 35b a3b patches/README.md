@@ -282,6 +282,7 @@ Copy `run/qwen4-35b-q4kxl.json` and/or `run/qwen4-35b-q6kxl.json` and replace `/
 | `patches/16-phase5-2-sm60-micro-opts.patch` | Phase 5.2: `STRATA_RESIDENT_PLAN_FAST=1|2`, `float4` gated MoE combine, 2048-wide BF16 GEMV + aux CTA, `route_topk_logits<256,8>`, prefill fused `gr_combine_f32_write_norm_rs[_inject]` / `bf16_dot_rows` / `gdn_conv_l2_reg` with `sm_60` launch_bounds guard (`0` new spills) |
 | `patches/strata-qwen4-p100-v0230-phase1-5-rollup.patch` | Single combined rollup of incremental patches `08..16` on top of `06+07` |
 | `patches/17-qwen4-moe-topk16-watch-your-norms.patch` | Opt-in inference-time MoE Top-K `8 → 16` + **Watch Your Norms (EMNLP 2026 Eq. 4)** (`--moe-topk 16 --moe-norm-k 8`, `0` new `sm_60` spills, default `k=8` bit-identical) |
+| `patches/18-upstream-portable-p0-arena-rope-kvstream.patch` | Opt-in P100 `sm_60` portable upstream switches: `STRATA_NATIVE_DENSE_ARENA=1` (contiguous NativeDense slab, ~450–520 MiB VRAM back to the expert cache), `STRATA_ROPE_TABLE_SKIP=1` (QSA RoPE table omission, 64/128/256 MiB at 256K/512K/1M), `STRATA_KV_STREAM_FAST=1` (fast KV streaming, removes `STACK:88` spills + serial PCIe round-trips); all default OFF = bit-identical to upstream |
 | `src/peft_lora.{hpp,cu}`, `src/qsa_attn_sm60.cuh`, `src/q8_sm60.cuh`, `src/dflash2.cu`, `src/kq_dots_avx2.{hpp,cpp}`, `src/kq_avx2.cpp`, `src/kq_dense_sm60.cuh`, `src/kq_expert_sm60.cuh` | Standalone readable copies of the custom Pascal `sm_60` CUDA and Haswell AVX2 kernel sources |
 | `profiles/expert-profile-qwen4-40x256.bin` | Pre-trained 40×256 Qwen4 expert routing profile (82 KB) |
 | `run/qwen4-35b-q4kxl.json`, `run/qwen4-35b-q6kxl.json`, `run/qwen4-35b-q8_0.json` | Tuned 256K-context config templates (`--vram-reserve-mib 448` + DFlash2 for Q4/Q6; Dec 7 Unsloth MTP `rt-iq4nl`, `STRATA_ATTN_SM60_HFMA2=1`, `STRATA_SELECT_LONG_AT=0`, `STRATA_Q8_INPLACE=1`, `STRATA_GR_Q8_SM60=12`, `--vram-reserve-mib 256` for Q8_0) |
@@ -325,6 +326,18 @@ Incremental patches `08..16` (also bundled as `patches/strata-qwen4-p100-v0230-p
     - `IQ3_XXS` + `Q8_0 PLE` (`k=8`, 100% VRAM): **99.2 tok/s** short / **1,001.2 pp, 73.2 dec tok/s** (18.8K Needle PASS)
     - `IQ3_XXS` + `BF16 PLE (SSD direct)` + `k=16 (WYN norm_k=8)` (100% VRAM, +1.5 MiB verify): **78.4 tok/s** short (-21%) / **822.1 pp, 70.6 dec tok/s** (18.8K Needle PASS)
     - `UD-Q6_K_XL` + `BF16 PLE (SSD direct)` + `k=16 (WYN norm_k=8)` (4,537/10,240 VRAM + CPU pool): **50.4 tok/s** short (clean GPU+CPU hybrid pass)
+
+---
+
+## Optional: Upstream P0 Portable VRAM & Streaming Switches (`STRATA_NATIVE_DENSE_ARENA` / `STRATA_ROPE_TABLE_SKIP` / `STRATA_KV_STREAM_FAST`)
+
+Incremental patch `18-upstream-portable-p0-arena-rope-kvstream.patch` ports three bit-exact, **all-opt-in** (unset = the upstream `v0.2.25` layout, byte-identical) upstream Strata optimizations verified safe on Tesla P100 (`sm_60`, no tensor cores, PCIe Gen3 x4):
+
+- **`STRATA_NATIVE_DENSE_ARENA=1`** — packs the NativeDense matrices into one contiguous slab instead of per-matrix `cudaMalloc`, returning **~450–520 MiB VRAM** to the expert cache (on a 16 GB P100 this lets `IQ3_XXS` reach full VRAM residency and adds ~450 resident `Q8_0`/`Q6_K` slots).
+- **`STRATA_ROPE_TABLE_SKIP=1`** — omits the QSA `cos_tab`/`sin_tab` RoPE tables on the native-RoPE path, saving **64 / 128 / 256 MiB** at 256K / 512K / 1M context.
+- **`STRATA_KV_STREAM_FAST=1`** — a 128-bit (`LDG.128`) KV streaming path that removes the default streaming copy's `STACK:88` register spills and its serial PCIe round-trips.
+
+All three are 0-ULP: greedy output is bit-identical with the flags on vs off, and they add **0 new `sm_60` register spills**. Set them in the engine environment to activate.
 
 ---
 

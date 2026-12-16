@@ -1,3 +1,19 @@
+# Incremental patch 18-upstream-portable-p0-arena-rope-kvstream.patch (14 files: opt-in P100 sm_60 portable upstream switches — STRATA_NATIVE_DENSE_ARENA contiguous NativeDense slab, STRATA_ROPE_TABLE_SKIP QSA RoPE table omission, STRATA_KV_STREAM_FAST fast KV streaming; all default OFF = bit-identical to the upstream v0.2.25 layout when unset)
+M	engine/CMakeLists.txt
+M	engine/cmake/backends/cpu.cmake
+A	engine/include/strata/core/dense_arena.hpp
+A	engine/include/strata/core/host_ranges.hpp
+M	engine/include/strata/core/native_dense.hpp
+A	engine/include/strata/core/rope_table_skip.hpp
+M	engine/include/strata/kernels/mrope.hpp
+A	engine/src/core/dense_arena_test.cpp
+M	engine/src/core/layer.cpp
+M	engine/src/core/native_dense.cpp
+M	engine/src/kernels/cuda/kv_stream.cu
+M	engine/src/kernels/cuda/native_rope.cu
+M	engine/tests/core/native_dense_price_test.cpp
+A	engine/tests/core/rope_table_skip_test.cpp
+
 # Incremental patch 06-qwen4-peft-lora.patch (8 files: opt-in runtime Hugging Face PEFT LoRA support for QSA q/k/v/o projections via --lora / --lora-scale)
 A	engine/include/strata/kernels/peft_lora.hpp
 A	engine/src/kernels/cuda/peft_lora.cu

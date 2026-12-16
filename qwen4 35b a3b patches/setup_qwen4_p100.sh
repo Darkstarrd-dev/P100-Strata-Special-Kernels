@@ -223,6 +223,7 @@ INCR_PATCH6="$SCRIPT_DIR/patches/06-qwen4-peft-lora.patch"
 INCR_PATCH7="$SCRIPT_DIR/patches/07-p100-sm60-zen3-optin.patch"
 ROLLUP_V0230="$SCRIPT_DIR/patches/strata-qwen4-p100-v0230-phase1-5-rollup.patch"
 INCR_PATCH17="$SCRIPT_DIR/patches/17-qwen4-moe-topk16-watch-your-norms.patch"
+INCR_PATCH18="$SCRIPT_DIR/patches/18-upstream-portable-p0-arena-rope-kvstream.patch"
 if [[ ! -f "$FULL_PATCH" ]]; then
   echo "ERROR: Patch not found at $FULL_PATCH" >&2
   exit 1
@@ -268,6 +269,10 @@ fi
 if [[ -f "$INCR_PATCH17" ]] && ! grep -q "native_router_set_topk_override" engine/include/strata/kernels/native_router.hpp 2>/dev/null; then
   git apply --whitespace=nowarn "$INCR_PATCH17"
   echo "      Applied 17-qwen4-moe-topk16-watch-your-norms.patch (opt-in --moe-topk 16 + Watch Your Norms Eq. 4)."
+fi
+if [[ -f "$INCR_PATCH18" ]] && ! grep -q "STRATA_NATIVE_DENSE_ARENA" engine/src/core/native_dense.cpp 2>/dev/null; then
+  git apply --whitespace=nowarn "$INCR_PATCH18"
+  echo "      Applied 18-upstream-portable-p0-arena-rope-kvstream.patch (opt-in STRATA_NATIVE_DENSE_ARENA / STRATA_ROPE_TABLE_SKIP / STRATA_KV_STREAM_FAST P100 portable switches)."
 fi
 
 # ---------------------------------------------------------------------------
